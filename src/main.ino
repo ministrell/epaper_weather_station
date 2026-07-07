@@ -4,12 +4,12 @@
  * Features:
  * - Current weather conditions with large icon display
  * - 5-day forecast grouped by day with daily high/low temperatures
- * - 24-hour temperature and precipitation graph
+ * - 20-hour temperature and precipitation graph
  * - Battery and WiFi signal strength indicators
  * - Low battery protection with visual warning
  * - Deep sleep power management with wake hour scheduling
  * 
- * Uses OpenWeatherMap One Call API 3.0 for weather data.
+ * Uses OpenWeatherMap One Call API 4.0 for weather data.
  * Time synchronization via API response (no NTP required).
  * 
  * Supports both ESP32 (5 Button dev kit) and ESP32-S3 (3 Button dev kit)
@@ -64,8 +64,8 @@
 #define Black         0x00
 
 // Program variables
-#define max_hourly_readings 48  // One Call API 3.0 provides 48 hours of hourly forecasts
-#define max_daily_readings 8    // One Call API 3.0 provides 8 days of daily forecasts
+#define max_hourly_readings 20  // One Call API 4.0 /timeline/1h returns up to 20 hourly records per call
+#define max_daily_readings 8    // One Call API 4.0 /timeline/1day returns up to 10 records per call; we keep the first 8
 
 // Forecast arrays - use static allocation for ESP32, heap allocation for ESP32-S3
 #if IS_ESP32_S3
@@ -113,7 +113,10 @@ void BeginSleep();
 uint8_t StartWiFi();
 void StopWiFi();
 void InitialiseSystem();
-bool DecodeWeather(WiFiClient& json);
+bool DecodeCurrentWeather(WiFiClient& json);
+bool DecodeHourlyForecast(WiFiClient& json);
+bool DecodeDailyForecast(WiFiClient& json);
+int fetchOneCallEndpoint(WiFiClient & client, const String & path, bool (*decoder)(WiFiClient&));
 int obtainWeatherData(WiFiClient & client); // Returns: 0 = success, 1 = API key invalid (401), 2 = other error
 boolean UpdateLocalTime();
 void SetRTCTimeFromAPI(time_t apiTime, int timezoneOffset);
@@ -765,20 +768,21 @@ String ConvertUnixTime(int unix_time) {
 }
 
 /**
- * Parse OpenWeatherMap One Call API 3.0 JSON response.
- * Extracts current weather, hourly forecasts (48h), and daily forecasts (8 days).
+ * Parse OpenWeatherMap One Call API 4.0 "/current" response.
  * Sets RTC time from API response timestamp.
- * 
+ * Today's high/low and pressure trend are filled in later by DecodeDailyForecast(),
+ * since 4.0 no longer bundles daily data into the current-conditions response.
+ *
  * @param json WiFiClient stream containing JSON response
  * @return true if parsing successful, false on error
  */
-bool DecodeWeather(WiFiClient& json) {
+bool DecodeCurrentWeather(WiFiClient& json) {
 #if DEBUG_LEVEL
   if (Serial) {
-    Serial.print(F("\nDeserializing One Call API 3.0 json... "));
+    Serial.print(F("\nDeserializing One Call API 4.0 current json... "));
   }
 #endif
-  auto doc = DynamicJsonDocument(64 * 1024);
+  DynamicJsonDocument doc(2 * 1024); // Live response ~400 bytes
   DeserializationError error = deserializeJson(doc, json);
   if (error) {
 #if DEBUG_LEVEL
@@ -789,50 +793,63 @@ bool DecodeWeather(WiFiClient& json) {
 #endif
     return false;
   }
-  JsonObject root = doc.as<JsonObject>();
+
+  int timezoneOffset = doc["timezone_offset"] | 0;
+  JsonObject current = doc["data"][0]; // "/current" always returns a single-element data array
+  if (current.isNull()) {
+    return false;
+  }
+
+  time_t apiTime = current["dt"].as<int>(); // Unix timestamp (UTC)
+
+  WxConditions[0].FTimezone   = timezoneOffset;
+  WxConditions[0].Dt          = apiTime;
+  WxConditions[0].Sunrise     = current["sunrise"].as<int>();
+  WxConditions[0].Sunset      = current["sunset"].as<int>();
+  WxConditions[0].Temperature = current["temp"].as<float>();
+  WxConditions[0].FeelsLike   = current["feels_like"].as<float>();
+  WxConditions[0].Pressure    = current["pressure"].as<int>();
+  WxConditions[0].Humidity    = current["humidity"].as<int>();
+  WxConditions[0].Cloudcover  = current["clouds"].as<int>();
+  WxConditions[0].Visibility  = current["visibility"].as<int>();
+  WxConditions[0].Windspeed   = current["wind_speed"].as<float>();
+  WxConditions[0].Winddir     = current["wind_deg"].as<float>();
+  WxConditions[0].Forecast0   = current["weather"][0]["description"].as<const char*>();
+  WxConditions[0].Icon        = current["weather"][0]["icon"].as<const char*>();
+
+  // Synchronize RTC with API time
+  SetRTCTimeFromAPI(apiTime, timezoneOffset);
+
+  return true;
+}
+
+/**
+ * Parse OpenWeatherMap One Call API 4.0 "/timeline/1h" response.
+ * Extracts up to max_hourly_readings (20) hourly forecast records - used for the 24-hour graph.
+ *
+ * @param json WiFiClient stream containing JSON response
+ * @return true if parsing successful, false on error
+ */
+bool DecodeHourlyForecast(WiFiClient& json) {
 #if DEBUG_LEVEL
   if (Serial) {
-    Serial.println(" Decoding One Call API 3.0 data");
+    Serial.print(F("\nDeserializing One Call API 4.0 hourly json... "));
   }
 #endif
-  
-  // Parse current weather conditions
-  JsonObject current = root["current"];
-  if (!current.isNull()) {
-    int timezoneOffset = doc["timezone_offset"] | 0;
-    time_t apiTime = current["dt"].as<int>(); // Unix timestamp (UTC)
-    
-    // Store current weather data
-    WxConditions[0].FTimezone   = timezoneOffset;
-    WxConditions[0].Dt         = apiTime;
-    WxConditions[0].Sunrise     = current["sunrise"].as<int>();
-    WxConditions[0].Sunset      = current["sunset"].as<int>();
-    WxConditions[0].Temperature = current["temp"].as<float>();
-    WxConditions[0].FeelsLike   = current["feels_like"].as<float>();
-    WxConditions[0].Pressure    = current["pressure"].as<int>();
-    WxConditions[0].Humidity     = current["humidity"].as<int>();
-    WxConditions[0].Cloudcover   = current["clouds"].as<int>();
-    WxConditions[0].Visibility   = current["visibility"].as<int>();
-    WxConditions[0].Windspeed    = current["wind_speed"].as<float>();
-    WxConditions[0].Winddir      = current["wind_deg"].as<float>();
-    WxConditions[0].Forecast0    = current["weather"][0]["description"].as<const char*>();
-    WxConditions[0].Icon         = current["weather"][0]["icon"].as<const char*>();
-    
-    // Synchronize RTC with API time
-    SetRTCTimeFromAPI(apiTime, timezoneOffset);
-    
-    // Get today's high/low from first daily forecast entry
-    JsonArray daily = root["daily"];
-    if (daily.size() > 0) {
-      JsonObject firstDay = daily[0];
-      JsonObject temp = firstDay["temp"];
-      WxConditions[0].High = temp["max"].as<float>();
-      WxConditions[0].Low  = temp["min"].as<float>();
+  DynamicJsonDocument doc(16 * 1024); // Live response ~6KB text, but ArduinoJson's internal
+                                       // representation needs ~2-3x that for per-value overhead + string storage
+  DeserializationError error = deserializeJson(doc, json);
+  if (error) {
+#if DEBUG_LEVEL
+    if (Serial) {
+      Serial.print(F("deserializeJson() failed: "));
+      Serial.println(error.c_str());
     }
+#endif
+    return false;
   }
-  
-  // Parse hourly forecasts (48 hours) - used for 24-hour graph
-  JsonArray hourly = root["hourly"];
+
+  JsonArray hourly = doc["data"];
 #if DEBUG_LEVEL
   if (Serial) {
     Serial.print(F("\nReceiving Hourly Forecast - "));
@@ -845,12 +862,11 @@ bool DecodeWeather(WiFiClient& json) {
     WxHourlyForecast[r].High        = hourly[r]["temp"].as<float>();
     WxHourlyForecast[r].Pressure    = hourly[r]["pressure"].as<float>();
     WxHourlyForecast[r].Humidity    = hourly[r]["humidity"].as<float>();
-    WxHourlyForecast[r].Icon        = hourly[r]["weather"][0]["icon"].as<const char*>();
     WxHourlyForecast[r].Cloudcover  = hourly[r]["clouds"].as<int>();
     WxHourlyForecast[r].Pop         = hourly[r]["pop"].as<float>(); // Probability of precipitation (0.0-1.0)
     WxHourlyForecast[r].Windspeed   = hourly[r]["wind_speed"].as<float>();
     WxHourlyForecast[r].Winddir     = hourly[r]["wind_deg"].as<float>();
-    
+
     // Parse optional precipitation fields (hourly API uses "1h" key)
     if (hourly[r]["rain"].isNull() || hourly[r]["rain"]["1h"].isNull()) {
       WxHourlyForecast[r].Rainfall = 0.0;
@@ -868,9 +884,42 @@ bool DecodeWeather(WiFiClient& json) {
     Serial.println(String(hourly.size()) + " periods received");
   }
 #endif
-  
-  // Parse daily forecasts (8 days) - used for 5-day forecast display
-  JsonArray daily = root["daily"];
+
+  return true;
+}
+
+/**
+ * Parse OpenWeatherMap One Call API 4.0 "/timeline/1day" response.
+ * Extracts up to max_daily_readings (8) daily forecast records - used for the 5-day forecast display.
+ * Also backfills today's high/low into WxConditions and computes the pressure trend,
+ * since 4.0's "/current" endpoint no longer includes daily data.
+ * Note: unlike 3.0, the 4.0 daily timeline does not return "pop" or a populated "weather"
+ * array - neither is rendered directly (icons are derived from cloud cover/rain elsewhere),
+ * so this is a silent, harmless gap rather than a parsing error.
+ *
+ * @param json WiFiClient stream containing JSON response
+ * @return true if parsing successful, false on error
+ */
+bool DecodeDailyForecast(WiFiClient& json) {
+#if DEBUG_LEVEL
+  if (Serial) {
+    Serial.print(F("\nDeserializing One Call API 4.0 daily json... "));
+  }
+#endif
+  DynamicJsonDocument doc(12 * 1024); // Live response ~4.2KB text, but ArduinoJson's internal
+                                       // representation needs ~2-3x that for per-value overhead + string storage
+  DeserializationError error = deserializeJson(doc, json);
+  if (error) {
+#if DEBUG_LEVEL
+    if (Serial) {
+      Serial.print(F("deserializeJson() failed: "));
+      Serial.println(error.c_str());
+    }
+#endif
+    return false;
+  }
+
+  JsonArray daily = doc["data"];
 #if DEBUG_LEVEL
   if (Serial) {
     Serial.print(F("\nReceiving Daily Forecast - "));
@@ -879,21 +928,20 @@ bool DecodeWeather(WiFiClient& json) {
   for (byte r = 0; r < max_daily_readings && r < daily.size(); r++) {
     JsonObject day = daily[r];
     JsonObject temp = day["temp"]; // Daily forecast has temp object with min/max/day/night
-    
+
     WxDailyForecast[r].Dt          = day["dt"].as<int>();
     WxDailyForecast[r].Temperature = temp["day"].as<float>(); // Daytime average temperature
     WxDailyForecast[r].Low         = temp["min"].as<float>();
     WxDailyForecast[r].High        = temp["max"].as<float>();
     WxDailyForecast[r].Pressure    = day["pressure"].as<float>();
     WxDailyForecast[r].Humidity    = day["humidity"].as<float>();
-    WxDailyForecast[r].Icon        = day["weather"][0]["icon"].as<const char*>();
     WxDailyForecast[r].Cloudcover  = day["clouds"].as<int>();
-    WxDailyForecast[r].Pop         = day["pop"].as<float>(); // Probability of precipitation
+    WxDailyForecast[r].Pop         = day["pop"].as<float>(); // Not present in 4.0 daily timeline; reads as 0
     WxDailyForecast[r].Windspeed   = day["wind_speed"].as<float>();
     WxDailyForecast[r].Winddir     = day["wind_deg"].as<float>();
     WxDailyForecast[r].Sunrise     = day["sunrise"].as<int>();
     WxDailyForecast[r].Sunset      = day["sunset"].as<int>();
-    
+
     // Parse optional precipitation (daily API provides total for the day, not per-hour)
     if (day["rain"].isNull()) {
       WxDailyForecast[r].Rainfall = 0.0;
@@ -911,7 +959,15 @@ bool DecodeWeather(WiFiClient& json) {
     Serial.println(String(daily.size()) + " days received");
   }
 #endif
-  
+
+  // Today's high/low used to come bundled with "current" in One Call 3.0;
+  // 4.0 splits current/daily into separate endpoints, so backfill it here instead.
+  if (daily.size() > 0) {
+    JsonObject firstDayTemp = daily[0]["temp"];
+    WxConditions[0].High = firstDayTemp["max"].as<float>();
+    WxConditions[0].Low  = firstDayTemp["min"].as<float>();
+  }
+
   // Calculate pressure trend: compare today's pressure with tomorrow's
   // "+" = rising, "-" = falling, "=" = stable
   if (daily.size() >= 2) {
@@ -921,64 +977,83 @@ bool DecodeWeather(WiFiClient& json) {
     if (pressure_trend > 0)  WxConditions[0].Trend = "+";
     if (pressure_trend < 0)  WxConditions[0].Trend = "-";
   }
-  
+
   return true;
 }
 
 /**
- * Fetch weather data from OpenWeatherMap One Call API 3.0.
- * Requests current weather, hourly forecast (48h), and daily forecast (8 days).
- * Excludes minutely forecast and alerts to reduce response size.
- * 
+ * Fetch one OpenWeatherMap One Call API 4.0 endpoint and parse it with the given decoder.
+ * Each endpoint returns its own small JSON document, parsed and discarded before the
+ * next request starts, so at most one document (~16KB max) is ever resident at a time -
+ * a large reduction from 3.0's single 64KB combined-response buffer.
+ *
  * @param client WiFiClient for HTTP connection
- * @return 0 if data received and parsed successfully, 1 if API key invalid (401), 2 for other errors
+ * @param path API path (e.g. "/data/4.0/onecall/current"), without query string
+ * @param decoder function to parse the response body into the Wx* globals
+ * @return 0 on success, 1 if API key invalid (401), 2 for other errors
  */
-int obtainWeatherData(WiFiClient & client) {
+int fetchOneCallEndpoint(WiFiClient & client, const String & path, bool (*decoder)(WiFiClient&)) {
   const String units = (String(settings.Units) == "M" ? "metric" : "imperial");
   client.stop(); // Close any existing connection
-  
+
   HTTPClient http;
-  // Build API request URI
-  String uri = "/data/3.0/onecall?lat=" + String(settings.Latitude) + "&lon=" + String(settings.Longitude) + 
-               "&exclude=minutely,alerts&appid=" + String(settings.apikey) + 
+  String uri = path + "?lat=" + String(settings.Latitude) + "&lon=" + String(settings.Longitude) +
+               "&appid=" + String(settings.apikey) +
                "&units=" + units + "&lang=" + String(settings.Language);
-  
+
   const char* server = "api.openweathermap.org";
 #if DEBUG_LEVEL
   if (Serial) {
     Serial.print("Connecting: ");
     Serial.print(String(server) + uri);
     Serial.println();
+    Serial.print("Free heap before fetch: ");
+    Serial.println(ESP.getFreeHeap());
   }
 #endif
-  
-  http.begin(client, server, 80, uri); // HTTP port 80 (use 443 + WiFiClientSecure for HTTPS)
+
+  http.begin(client, server, 80, uri); // HTTP port 80 (One Call 4.0 also answers on plain HTTP)
   int httpCode = http.GET();
-  
+
+  int result;
   if (httpCode == HTTP_CODE_OK) {
-    if (!DecodeWeather(http.getStream())) {
-      http.end();
-      return 2; // Parsing error
-    }
-    client.stop();
-    http.end();
-    return 0; // Success
-  }
-  else {
+    result = decoder(http.getStream()) ? 0 : 2; // 0 = success, 2 = parsing error
+  } else {
 #if DEBUG_LEVEL
     if (Serial) {
       Serial.printf("connection failed, http error code %i %s\n", httpCode, http.errorToString(httpCode));
     }
 #endif
-    client.stop();
-    http.end();
-    
-    // Check if error is due to invalid API key (HTTP 401 Unauthorized)
-    if (httpCode == 401) {
-      return 1; // API key invalid
-    }
-    return 2; // Other error
+    result = (httpCode == 401) ? 1 : 2; // 1 = invalid API key, 2 = other error
   }
+
+#if DEBUG_LEVEL
+  if (Serial) {
+    Serial.print("Free heap after fetch: ");
+    Serial.println(ESP.getFreeHeap());
+  }
+#endif
+  client.stop();
+  http.end();
+  return result;
+}
+
+/**
+ * Fetch weather data from OpenWeatherMap One Call API 4.0.
+ * Unlike 3.0's single combined endpoint, 4.0 splits current/hourly/daily into
+ * separate calls; minutely and alerts are simply not requested (no "exclude" param exists in 4.0).
+ *
+ * @param client WiFiClient for HTTP connection
+ * @return 0 if data received and parsed successfully, 1 if API key invalid (401), 2 for other errors
+ */
+int obtainWeatherData(WiFiClient & client) {
+  int result = fetchOneCallEndpoint(client, "/data/4.0/onecall/current", DecodeCurrentWeather);
+  if (result != 0) return result;
+
+  result = fetchOneCallEndpoint(client, "/data/4.0/onecall/timeline/1h", DecodeHourlyForecast);
+  if (result != 0) return result;
+
+  return fetchOneCallEndpoint(client, "/data/4.0/onecall/timeline/1day", DecodeDailyForecast);
 }
 
 /**

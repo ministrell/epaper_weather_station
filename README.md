@@ -42,7 +42,7 @@ During setup mode, the unit acts as a Wifi Access Point with the SSID "ESP Weath
 ![Setup Mode](https://github.com/user-attachments/assets/eb291f30-7753-4fa0-aff7-e5e370bb9f7d)
 
 <ul>
-<li><b>OpenWeatherMap API Key</b> - Weather data is provided by OpenWeatherMap, which provides free forecast data.  You will need to establish an account at https://openweathermap.org/ and request an API key through their website.  The API is free for up to 1000 calls a day.  With the default configuration, the unit makes only 24 API calls per day, so this is plenty.  </li>
+<li><b>OpenWeatherMap API Key</b> - Weather data is provided by OpenWeatherMap's One Call API 4.0, which requires its own "One Call by Call" subscription (a key from the older One Call 3.0 will not work).  You will need to establish an account at https://openweathermap.org/ and subscribe to One Call by Call to get an API key.  The API is free for up to 1000 calls a day.  Each weather update makes 3 API calls (current conditions, hourly forecast, daily forecast); with the default hourly update frequency, the unit makes about 72 API calls per day, so this is plenty.  </li>
 <li><b>Wifi Network</b> - The weather station must connect to the internet in order to collect weather forecast data.  Provide SSID of your wifi network for it to connect to.  </li>
 <li><b>Wifi Password</b> - Provide the password for your wifi network.  </li>
 <li><b>Location String</b> - This is the name of the location that weather will be provided for.  The recommended format is "City, State, Country" or similar.  You can use the search bar on the homepage of https://openweathermap.org/ to determine the appropriate location string if you are unsure. </li> 
