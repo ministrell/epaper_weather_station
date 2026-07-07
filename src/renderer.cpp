@@ -652,16 +652,19 @@ void drawForecast(Forecast_record_type *forecast, int num_forecasts, tm *timeInf
   for (int day = 0; day < dayCount; day++) {
     int x = forecastXStart + (day * forecastWidth);
     
+    // dailyForecasts[day].dayTime is a UTC timestamp from the API - convert to local
+    // time before reading day-of-week or hour, same as the outlook graph's x-axis labels do.
+    time_t dayTimeLocal = dailyForecasts[day].dayTime + globalTimezoneOffset;
+    struct tm *dayTm = gmtime(&dayTimeLocal);
+
     // Get day of week from the day's timestamp
-    struct tm *dayTm = localtime(&dailyForecasts[day].dayTime);
     setFont(OpenSans12B);
     char dayBuffer[8] = {};
     strftime(dayBuffer, sizeof(dayBuffer), "%a", dayTm);
     drawString(x + forecastWidth / 2, forecastY - 110, dayBuffer, CENTER, Black);
-    
+
     // Determine day/night icon based on first period's hour (6 AM - 6 PM = day)
-    struct tm *firstPeriodTm = localtime(&dailyForecasts[day].dayTime);
-    int hour = firstPeriodTm->tm_hour;
+    int hour = dayTm->tm_hour;
     bool isDay = (hour >= 6 && hour < 18);
     
     // Get icon based on average cloud cover and precipitation
