@@ -363,6 +363,9 @@ void runSetupMode() {
                 String ssid = extractParam(header, "ssid");
                 String password = extractParam(header, "password");
                 String location = extractParam(header, "location");
+                String customName = extractParam(header, "customName");
+                String customLat = extractParam(header, "customLat");
+                String customLon = extractParam(header, "customLon");
                 String units = extractParam(header, "units");
                 String frequency = extractParam(header, "frequency");
                 String startHour = extractParam(header, "startHour");
@@ -380,6 +383,12 @@ void runSetupMode() {
                   Serial.println(password.length() > 0 ? "***" : "(empty)");
                   Serial.print("Location: ");
                   Serial.println(location.length() > 0 ? location : "(empty)");
+                  Serial.print("Custom Location Name: ");
+                  Serial.println(customName.length() > 0 ? customName : "(empty)");
+                  Serial.print("Custom Latitude: ");
+                  Serial.println(customLat.length() > 0 ? customLat : "(empty)");
+                  Serial.print("Custom Longitude: ");
+                  Serial.println(customLon.length() > 0 ? customLon : "(empty)");
                   Serial.print("Units: ");
                   Serial.println(units.length() > 0 ? units : "(empty)");
                   Serial.print("Update Frequency (minutes): ");
@@ -420,7 +429,37 @@ void runSetupMode() {
                   validationError = true;
                   errorMessage += "Location too long (max 127 characters). ";
                 }
-                
+
+                // Validate Custom Location Name (max 127 chars)
+                if (customName.length() > 127) {
+                  validationError = true;
+                  errorMessage += "Custom Location Name too long (max 127 characters). ";
+                }
+
+                // Validate Custom Latitude/Longitude - the OpenWeatherMap API operates on
+                // coordinates directly, so providing both here skips geocoding entirely.
+                // Either both must be provided, or neither (falls back to Location search below).
+                bool useCustomCoordinates = (customLat.length() > 0 || customLon.length() > 0);
+                float customLatVal = 0.0;
+                float customLonVal = 0.0;
+                if (useCustomCoordinates) {
+                  if (customLat.length() == 0 || customLon.length() == 0) {
+                    validationError = true;
+                    errorMessage += "Custom Latitude and Custom Longitude must both be provided together. ";
+                  } else {
+                    customLatVal = customLat.toFloat();
+                    customLonVal = customLon.toFloat();
+                    if (customLatVal < -90.0 || customLatVal > 90.0) {
+                      validationError = true;
+                      errorMessage += "Custom Latitude must be between -90 and 90. ";
+                    }
+                    if (customLonVal < -180.0 || customLonVal > 180.0) {
+                      validationError = true;
+                      errorMessage += "Custom Longitude must be between -180 and 180. ";
+                    }
+                  }
+                }
+
                 // Validate Units (must be "I" or "M")
                 if (units.length() > 0 && units != "I" && units != "M") {
                   validationError = true;
@@ -542,9 +581,6 @@ void runSetupMode() {
                 strncpy(settings.password, password.c_str(), sizeof(settings.password) - 1);
                 settings.password[sizeof(settings.password) - 1] = '\0';
                 
-                strncpy(settings.City, location.c_str(), sizeof(settings.City) - 1);
-                settings.City[sizeof(settings.City) - 1] = '\0';
-                
                 // Set Units (use validated value or keep current)
                 if (units.length() > 0 && (units == "I" || units == "M")) {
                   settings.Units[0] = units.charAt(0);
@@ -555,12 +591,31 @@ void runSetupMode() {
                 settings.WakeupHour = wakeupHour;
                 settings.SleepHour = sleepHour;
                 
-                // Set Latitude and Longitude to invalid value (-181)
-                strncpy(settings.Latitude, "-181", sizeof(settings.Latitude) - 1);
-                settings.Latitude[sizeof(settings.Latitude) - 1] = '\0';
-                strncpy(settings.Longitude, "-181", sizeof(settings.Longitude) - 1);
-                settings.Longitude[sizeof(settings.Longitude) - 1] = '\0';
-                
+                if (useCustomCoordinates) {
+                  // Custom coordinates provided - use them directly and skip geocoding.
+                  String latStr = String(customLatVal, 6); // 6 decimal places for precision
+                  String lonStr = String(customLonVal, 6);
+                  strncpy(settings.Latitude, latStr.c_str(), sizeof(settings.Latitude) - 1);
+                  settings.Latitude[sizeof(settings.Latitude) - 1] = '\0';
+                  strncpy(settings.Longitude, lonStr.c_str(), sizeof(settings.Longitude) - 1);
+                  settings.Longitude[sizeof(settings.Longitude) - 1] = '\0';
+
+                  // Display name defaults to the coordinates themselves if none given
+                  String displayName = customName.length() > 0 ? customName : (latStr + ", " + lonStr);
+                  strncpy(settings.City, displayName.c_str(), sizeof(settings.City) - 1);
+                  settings.City[sizeof(settings.City) - 1] = '\0';
+                } else {
+                  // No custom coordinates - use the Location search string and geocode it on next boot
+                  strncpy(settings.City, location.c_str(), sizeof(settings.City) - 1);
+                  settings.City[sizeof(settings.City) - 1] = '\0';
+
+                  // Set Latitude and Longitude to invalid value (-181) to trigger geocoding
+                  strncpy(settings.Latitude, "-181", sizeof(settings.Latitude) - 1);
+                  settings.Latitude[sizeof(settings.Latitude) - 1] = '\0';
+                  strncpy(settings.Longitude, "-181", sizeof(settings.Longitude) - 1);
+                  settings.Longitude[sizeof(settings.Longitude) - 1] = '\0';
+                }
+
                 // Save settings to EEPROM
                 saveSettings();
 #if DEBUG_LEVEL
@@ -646,15 +701,43 @@ void runSetupMode() {
                 client.println("\" placeholder=\"Enter WiFi password\">");
                 client.println("</div>");
                 
-                // Location
+                // Location (search by name, geocoded to coordinates on next boot)
                 client.println("<div class=\"input-group\">");
                 client.println("<label for=\"location\">Location:</label>");
                 client.print("<input type=\"text\" id=\"location\" name=\"location\" value=\"");
                 client.print(escapeHtml(String(settings.City)));
                 client.println("\" placeholder=\"Chicago, IL, US\">");
-                client.println("<div class=\"help-text\">In the format Town/City, State/Province, Country; example 'Chicago, IL, US'</div>");
+                client.println("<div class=\"help-text\">In the format Town/City, State/Province, Country; example 'Chicago, IL, US'. Ignored if Custom Latitude/Longitude below are filled in.</div>");
                 client.println("</div>");
-                
+
+                // Custom coordinates (bypasses geocoding - the weather API operates on
+                // coordinates directly, so this is useful for locations that don't geocode
+                // well, or to skip the geocoding lookup entirely)
+                bool hasValidCoordinates = (String(settings.Latitude).toFloat() > -180.0 &&
+                                             String(settings.Latitude).toFloat() < 180.0);
+                client.println("<div class=\"input-group\">");
+                client.println("<label for=\"customName\">Custom Location Name (optional):</label>");
+                client.print("<input type=\"text\" id=\"customName\" name=\"customName\" value=\"");
+                client.print(escapeHtml(String(settings.City)));
+                client.println("\" placeholder=\"Cabin\">");
+                client.println("<div class=\"help-text\">Name shown on the display. Defaults to the coordinates below if left blank.</div>");
+                client.println("</div>");
+
+                client.println("<div class=\"input-group\">");
+                client.println("<label for=\"customLat\">Custom Latitude:</label>");
+                client.print("<input type=\"text\" id=\"customLat\" name=\"customLat\" value=\"");
+                client.print(hasValidCoordinates ? escapeHtml(String(settings.Latitude)) : "");
+                client.println("\" placeholder=\"41.8832\">");
+                client.println("</div>");
+
+                client.println("<div class=\"input-group\">");
+                client.println("<label for=\"customLon\">Custom Longitude:</label>");
+                client.print("<input type=\"text\" id=\"customLon\" name=\"customLon\" value=\"");
+                client.print(hasValidCoordinates ? escapeHtml(String(settings.Longitude)) : "");
+                client.println("\" placeholder=\"-87.6324\">");
+                client.println("<div class=\"help-text\">-90 to 90 for latitude, -180 to 180 for longitude. Fill in both to use exact coordinates instead of the Location search above.</div>");
+                client.println("</div>");
+
                 // Units dropdown
                 client.println("<div class=\"input-group\">");
                 client.println("<label for=\"units\">Units:</label>");
