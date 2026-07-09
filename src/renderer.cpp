@@ -86,6 +86,39 @@ void DrawAngledLine(int x, int y, int x1, int y1, int size, int color) {
   fillTriangle(x - dx, y + dy, x1 - dx, y1 + dy, x1 + dx, y1 - dy, color);
 }
 
+/**
+ * Draw a wind direction arrow centered at (cx, cy), pointing in the direction the wind
+ * is blowing toward (meteorological wind_deg is the direction it blows FROM, so we
+ * rotate by 180 degrees).
+ *
+ * @param cx, cy Center point of the arrow
+ * @param length Total length of the arrow from tail to tip, in pixels
+ * @param directionDeg Meteorological wind direction in degrees (0 = North, clockwise)
+ * @param color Fill/line color
+ */
+void drawWindArrow(int cx, int cy, int length, float directionDeg, int color) {
+  float rad = (directionDeg + 180.0) * M_PI / 180.0;
+  float dx = sin(rad);
+  float dy = -cos(rad); // screen Y grows downward, so North (0 deg) points up (-Y)
+
+  int tailX = cx - (int)round(dx * length * 0.5);
+  int tailY = cy - (int)round(dy * length * 0.5);
+  int tipX  = cx + (int)round(dx * length * 0.5);
+  int tipY  = cy + (int)round(dy * length * 0.5);
+
+  DrawAngledLine(tailX, tailY, tipX, tipY, 2, color); // shaft
+
+  // Arrowhead: filled triangle at the tip, swept back from the shaft direction
+  float headLen = length * 0.45;
+  float headHalfAngle = 28.0 * M_PI / 180.0;
+  float backRad = rad + M_PI;
+  int h1x = tipX + (int)round(sin(backRad - headHalfAngle) * headLen);
+  int h1y = tipY + (int)round(-cos(backRad - headHalfAngle) * headLen);
+  int h2x = tipX + (int)round(sin(backRad + headHalfAngle) * headLen);
+  int h2y = tipY + (int)round(-cos(backRad + headHalfAngle) * headLen);
+  fillTriangle(tipX, tipY, h1x, h1y, h2x, h2y, color);
+}
+
 // Icon building blocks (from source repo)
 void addcloud(int x, int y, int scale, int linesize) {
   fillCircle(x - scale * 3, y, scale, Black);
@@ -847,11 +880,27 @@ void drawOutlookGraph(Forecast_record_type *forecast, int num_forecasts, tm *tim
     }
   }
   
-  // Draw x-axis time labels (approximately 4-5 labels across 24 hours)
+  // Shared tick spacing for wind arrows and x-axis time labels (approximately 4-5 ticks across 24 hours)
   setFont(OpenSans8B);
   int labelInterval = (forecastCount > 0) ? (forecastCount / 4) : 6;
   if (labelInterval < 1) labelInterval = 1;
-  
+
+  // Draw wind direction arrows + speed labels in the graph's top margin, at the same
+  // ticks as the time labels below. Placed high enough that the temperature line's
+  // 10% headroom padding rarely overlaps them.
+  int windArrowY = graphY + 22;
+  for (int i = 0; i < forecastCount; i += labelInterval) {
+    int idx = validForecastIndices[i];
+    int x = graphX + (i * graphWidth / forecastCount);
+    drawWindArrow(x, windArrowY, 16, forecast[idx].Winddir, Black);
+
+    char speedBuffer[10];
+    const char *speedUnit = (String(settings.Units) == "M") ? "m/s" : "mph";
+    snprintf(speedBuffer, sizeof(speedBuffer), "%.0f%s", forecast[idx].Windspeed, speedUnit);
+    drawString(x, windArrowY + 16, String(speedBuffer), CENTER, Black);
+  }
+
+  // Draw x-axis time labels (approximately 4-5 labels across 24 hours)
   for (int i = 0; i < forecastCount; i += labelInterval) {
     int idx = validForecastIndices[i];
     int x = graphX + (i * graphWidth / forecastCount);
