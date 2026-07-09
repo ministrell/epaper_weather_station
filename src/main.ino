@@ -576,8 +576,12 @@ void setup() {
       // RTC is set - check if current time is within wake hours
       UpdateLocalTime();
       
-      // SleepHour == 24 means "never sleep" (always wake)
-      if (settings.SleepHour == 24) {
+      // SleepHour == 24 means "never sleep" (always wake).
+      // WakeupHour == SleepHour is a degenerate 1-hour-a-day window (likely misconfigured
+      // via setup mode) rather than a deliberate schedule - treat it as "always wake" too,
+      // since silently skipping display updates 23 hours a day with no error shown is far
+      // more surprising than ignoring a nonsensical wake-hour range.
+      if (settings.SleepHour == 24 || settings.WakeupHour == settings.SleepHour) {
         WakeUp = true; // Always wake regardless of hour
       } else {
         // Handle wake hours that span midnight (e.g., 22:00 to 06:00)

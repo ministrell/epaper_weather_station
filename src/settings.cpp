@@ -108,6 +108,18 @@ bool loadSettings() {
 #if DEBUG_LEVEL
   if (Serial) {
     Serial.println("Settings loaded from EEPROM");
+    Serial.println("=== Settings Dump ===");
+    Serial.println("City: " + String(settings.City));
+    Serial.println("Latitude: " + String(settings.Latitude));
+    Serial.println("Longitude: " + String(settings.Longitude));
+    Serial.println("Language: " + String(settings.Language));
+    Serial.println("Units: " + String(settings.Units));
+    Serial.println("SleepDuration: " + String(settings.SleepDuration));
+    Serial.println("WakeupHour: " + String(settings.WakeupHour));
+    Serial.println("SleepHour: " + String(settings.SleepHour));
+    Serial.println("ssid: " + String(settings.ssid));
+    Serial.println("apikey set: " + String(strlen(settings.apikey) > 0 ? "yes" : "no"));
+    Serial.println("=== End Settings Dump ===");
   }
 #endif
   return true;

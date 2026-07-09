@@ -524,22 +524,15 @@ void runSetupMode() {
                   }
                 }
                 
-                // Validate that startHour is less than stopHour
-                // If not, set stopHour equal to startHour
-                // Note: If stopHour is 24 (never sleep), skip this check as 24 is a special value
-                if (!validationError && sleepHour != 24) {
-                  if (wakeupHour >= sleepHour) {
-                    // Start hour is not less than stop hour - set stopHour equal to startHour
-                    sleepHour = wakeupHour;
-#if DEBUG_LEVEL
-                    if (Serial) {
-                      Serial.print("Warning: Start Hour (");
-                      Serial.print(wakeupHour);
-                      Serial.print(") is not less than Stop Hour. Setting Stop Hour to ");
-                      Serial.println(sleepHour);
-                    }
-#endif
-                  }
+                // Validate that startHour is strictly less than stopHour.
+                // Note: If stopHour is 24 (never sleep), skip this check as 24 is a special value.
+                // A wakeupHour >= sleepHour used to be silently "fixed" by setting stopHour equal
+                // to startHour, which collapses the wake window to a single hour a day and skips
+                // the display update (with no error shown) the other 23 hours - reject it instead
+                // so the problem is visible here, not as a mysteriously stale display later.
+                if (!validationError && sleepHour != 24 && wakeupHour >= sleepHour) {
+                  validationError = true;
+                  errorMessage += "Stop Updating Hour must be after Start Updating Hour (or choose 12 AM/None for always-on). ";
                 }
                 
                 // If validation failed, send error response
