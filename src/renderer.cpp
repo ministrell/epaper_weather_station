@@ -38,6 +38,7 @@
 extern uint8_t *framebuffer;
 extern GFXfont currentFont;
 extern int globalTimezoneOffset;  // Timezone offset in seconds (positive = east of UTC)
+extern String lastFetchErrorDetail;  // Set by fetchOneCallEndpoint() on failure; see drawWeatherErrorScreen()
 
 // Helper drawing functions - wrappers around EPD driver functions
 void fillCircle(int x, int y, int r, uint8_t color) {
@@ -1158,6 +1159,39 @@ void drawWiFiErrorScreen() {
   
   // Draw centered text
   drawString(x, y, message, CENTER, Black);
+}
+
+/**
+ * Draw a detailed weather-fetch error screen, distinguishing network/HTTP/JSON failures
+ * (via lastFetchErrorDetail, set by fetchOneCallEndpoint()) instead of the generic
+ * "WiFi Connection Failed" message - which is misleading here since WiFi did connect fine;
+ * the failure happened later, talking to the OpenWeatherMap API.
+ */
+void drawWeatherErrorScreen() {
+  // Ensure framebuffer is white
+  memset(framebuffer, 0xFF, EPD_WIDTH * EPD_HEIGHT / 2);
+
+  int centerX = DISP_WIDTH / 2;
+  int startY = DISP_HEIGHT / 4; // Start at 1/4 from top
+
+  // Draw title "Weather Update Failed" in OpenSans24B
+  setFont(OpenSans24B);
+  String title = "Weather Update Failed";
+  uint16_t titleHeight = getStringHeight(title);
+  drawString(centerX, startY, title, CENTER, Black);
+
+  // Draw the specific diagnostic detail in a smaller font (OpenSans12B), since it can run
+  // longer than the fixed short messages on the other error screens (e.g. includes the
+  // failing endpoint name and the underlying HTTP/JSON error text).
+  setFont(OpenSans12B);
+  int currentY = startY + titleHeight + 30;
+  String detail = (lastFetchErrorDetail.length() > 0) ? lastFetchErrorDetail : "Unknown error";
+  drawString(centerX, currentY, detail, CENTER, Black);
+
+  // Draw closing note in OpenSans18B, matching the other error screens' body font
+  setFont(OpenSans18B);
+  currentY += getStringHeight(detail) + 30;
+  drawString(centerX, currentY, "Will retry automatically.", CENTER, Black);
 }
 
 /**

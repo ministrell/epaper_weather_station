@@ -104,6 +104,11 @@ String  Date_str = "-- --- ----";
 int     wifi_signal, CurrentHour = 0, CurrentMin = 0, CurrentSec = 0, EventCnt = 0, vref = 1100;
 int     globalTimezoneOffset = 0;  // Timezone offset in seconds (positive = east of UTC)
 
+// Diagnostic info about the most recent weather-fetch failure, used by drawWeatherErrorScreen()
+// to show what actually went wrong instead of a generic "WiFi Connection Failed" message.
+String  lastFetchErrorDetail = "";
+String  lastDecodeError = "";
+
 // RTC memory variable to track if low battery screen has been shown
 // This persists across deep sleep
 RTC_DATA_ATTR bool lowBatteryScreenShown = false;
@@ -116,7 +121,7 @@ void InitialiseSystem();
 bool DecodeCurrentWeather(WiFiClient& json);
 bool DecodeHourlyForecast(WiFiClient& json);
 bool DecodeDailyForecast(WiFiClient& json);
-int fetchOneCallEndpoint(WiFiClient & client, const String & path, bool (*decoder)(WiFiClient&));
+int fetchOneCallEndpoint(WiFiClient & client, const String & path, bool (*decoder)(WiFiClient&), const char* endpointLabel);
 int obtainWeatherData(WiFiClient & client); // Returns: 0 = success, 1 = API key invalid (401), 2 = other error
 boolean UpdateLocalTime();
 void SetRTCTimeFromAPI(time_t apiTime, int timezoneOffset);
@@ -678,15 +683,16 @@ void setup() {
         epd_draw_grayscale_image(epd_full_screen(), framebuffer);
         epd_poweroff_all();
       } else {
-        // Other error - show generic error message
+        // Other error - show specific diagnostic detail (network/HTTP/JSON), not a generic
+        // "WiFi Connection Failed" message that would be misleading when WiFi is actually fine.
 #if DEBUG_LEVEL
         if (Serial) {
-          Serial.println("Failed to receive weather data");
+          Serial.println("Failed to receive weather data: " + lastFetchErrorDetail);
         }
 #endif
         epd_poweron();
         epd_clear();
-        drawWiFiErrorScreen(); // Reuse WiFi error screen for generic errors
+        drawWeatherErrorScreen();
         epd_draw_grayscale_image(epd_full_screen(), framebuffer);
         epd_poweroff_all();
       }
@@ -795,6 +801,7 @@ bool DecodeCurrentWeather(WiFiClient& json) {
       Serial.println(error.c_str());
     }
 #endif
+    lastDecodeError = error.c_str();
     return false;
   }
 
@@ -850,6 +857,7 @@ bool DecodeHourlyForecast(WiFiClient& json) {
       Serial.println(error.c_str());
     }
 #endif
+    lastDecodeError = error.c_str();
     return false;
   }
 
@@ -920,6 +928,7 @@ bool DecodeDailyForecast(WiFiClient& json) {
       Serial.println(error.c_str());
     }
 #endif
+    lastDecodeError = error.c_str();
     return false;
   }
 
@@ -994,11 +1003,15 @@ bool DecodeDailyForecast(WiFiClient& json) {
  * @param client WiFiClient for HTTP connection
  * @param path API path (e.g. "/data/4.0/onecall/current"), without query string
  * @param decoder function to parse the response body into the Wx* globals
+ * @param endpointLabel human-readable name of this endpoint (e.g. "current conditions"),
+ *        used to build a specific diagnostic message in lastFetchErrorDetail on failure
  * @return 0 on success, 1 if API key invalid (401), 2 for other errors
  */
-int fetchOneCallEndpoint(WiFiClient & client, const String & path, bool (*decoder)(WiFiClient&)) {
+int fetchOneCallEndpoint(WiFiClient & client, const String & path, bool (*decoder)(WiFiClient&), const char* endpointLabel) {
   const String units = (String(settings.Units) == "M" ? "metric" : "imperial");
   client.stop(); // Close any existing connection
+  lastFetchErrorDetail = ""; // Reset before this attempt so a stale message can't linger
+  lastDecodeError = "";
 
   HTTPClient http;
   String uri = path + "?lat=" + String(settings.Latitude) + "&lon=" + String(settings.Longitude) +
@@ -1022,6 +1035,9 @@ int fetchOneCallEndpoint(WiFiClient & client, const String & path, bool (*decode
   int result;
   if (httpCode == HTTP_CODE_OK) {
     result = decoder(http.getStream()) ? 0 : 2; // 0 = success, 2 = parsing error
+    if (result != 0) {
+      lastFetchErrorDetail = "Bad " + String(endpointLabel) + " response (" + lastDecodeError + ")";
+    }
   } else {
 #if DEBUG_LEVEL
     if (Serial) {
@@ -1029,6 +1045,15 @@ int fetchOneCallEndpoint(WiFiClient & client, const String & path, bool (*decode
     }
 #endif
     result = (httpCode == 401) ? 1 : 2; // 1 = invalid API key, 2 = other error
+    if (httpCode < 0) {
+      // Negative codes are connection-level failures (DNS, refused, timeout - see HTTPClient.h),
+      // not HTTP responses at all, so WiFi itself may be fine but the server was unreachable.
+      lastFetchErrorDetail = "Could not reach server for " + String(endpointLabel) + " (" + http.errorToString(httpCode) + ")";
+    } else if (httpCode == 429) {
+      lastFetchErrorDetail = "Rate limited (HTTP 429) fetching " + String(endpointLabel);
+    } else if (httpCode != 401) {
+      lastFetchErrorDetail = "HTTP " + String(httpCode) + " fetching " + String(endpointLabel);
+    }
   }
 
 #if DEBUG_LEVEL
@@ -1051,13 +1076,13 @@ int fetchOneCallEndpoint(WiFiClient & client, const String & path, bool (*decode
  * @return 0 if data received and parsed successfully, 1 if API key invalid (401), 2 for other errors
  */
 int obtainWeatherData(WiFiClient & client) {
-  int result = fetchOneCallEndpoint(client, "/data/4.0/onecall/current", DecodeCurrentWeather);
+  int result = fetchOneCallEndpoint(client, "/data/4.0/onecall/current", DecodeCurrentWeather, "current conditions");
   if (result != 0) return result;
 
-  result = fetchOneCallEndpoint(client, "/data/4.0/onecall/timeline/1h", DecodeHourlyForecast);
+  result = fetchOneCallEndpoint(client, "/data/4.0/onecall/timeline/1h", DecodeHourlyForecast, "hourly forecast");
   if (result != 0) return result;
 
-  return fetchOneCallEndpoint(client, "/data/4.0/onecall/timeline/1day", DecodeDailyForecast);
+  return fetchOneCallEndpoint(client, "/data/4.0/onecall/timeline/1day", DecodeDailyForecast, "daily forecast");
 }
 
 /**

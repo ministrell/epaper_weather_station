@@ -26,6 +26,7 @@ void drawOutlookGraph(Forecast_record_type *forecast, int num_forecasts, tm *tim
 void drawStatusBar(const String &statusStr, const String &refreshTimeStr, int rssi, uint32_t batVoltage);
 void drawLowBatteryScreen();
 void drawWiFiErrorScreen();
+void drawWeatherErrorScreen();
 void drawSetupModeScreen();
 void drawInvalidLocationScreen();
 void drawInvalidAPIKeyScreen();
