@@ -189,47 +189,49 @@ void addfog(int x, int y, int scale, int linesize, bool IconSize) {
   }
 }
 
-void addmoon(int x, int y, bool IconSize) {
-  int xOffset = 65;
-  int yOffset = 12;
-  if (IconSize == LargeIcon) {
-    xOffset = 130;
-    yOffset = -40;
-  }
-  fillCircle(x - 28 + xOffset, y - 37 + yOffset, uint16_t(Small * 1.0), Black);
-  fillCircle(x - 16 + xOffset, y - 37 + yOffset, uint16_t(Small * 1.6), White);
+// Crescent moon occupying roughly the same footprint as addsun() at the same scale.
+// Draw it before any overlapping cloud: the white cut-out would otherwise erase the cloud.
+void addmoon(int x, int y, int scale) {
+  int r = scale * 1.5;
+  fillCircle(x, y, r, Black);
+  fillCircle(x + r * 0.5, y - r * 0.3, r * 0.85, White);
+}
+
+// Sun by day, moon by night (OWM icon codes ending in 'n').
+void addsunormoon(int x, int y, int scale, bool IconSize, const String &IconName) {
+  if (IconName.endsWith("n")) addmoon(x, y, scale);
+  else                        addsun(x, y, scale, IconSize);
 }
 
 // Main icon functions (from source repo)
 void ClearSky(int x, int y, bool IconSize, String IconName) {
   int scale = Small;
-  if (IconName.endsWith("n")) addmoon(x, y, IconSize);
   if (IconSize == LargeIcon) scale = Large;
   y += (IconSize ? 0 : 10);
-  addsun(x, y, scale * (IconSize ? 1.7 : 1.2), IconSize);
+  addsunormoon(x, y, scale * (IconSize ? 1.7 : 1.2), IconSize, IconName);
 }
 
 void BrokenClouds(int x, int y, bool IconSize, String IconName) {
   int scale = Small, linesize = 5;
-  if (IconName.endsWith("n")) addmoon(x, y, IconSize);
   y += 15;
   if (IconSize == LargeIcon) scale = Large;
-  addsun(x - scale * 1.8, y - scale * 1.8, scale, IconSize);
+  addsunormoon(x - scale * 1.8, y - scale * 1.8, scale, IconSize, IconName);
   addcloud(x, y, scale * (IconSize ? 1 : 0.75), linesize);
 }
 
 void FewClouds(int x, int y, bool IconSize, String IconName) {
   int scale = Small, linesize = 5;
-  if (IconName.endsWith("n")) addmoon(x, y, IconSize);
   y += 15;
   if (IconSize == LargeIcon) scale = Large;
-  addcloud(x + (IconSize ? 10 : 0), y, scale * (IconSize ? 0.9 : 0.8), linesize);
-  addsun((x + (IconSize ? 10 : 0)) - scale * 1.8, y - scale * 1.6, scale, IconSize);
+  int cx = x + (IconSize ? 10 : 0);
+  bool night = IconName.endsWith("n");
+  if (night) addmoon(cx - scale * 1.8, y - scale * 1.6, scale);
+  addcloud(cx, y, scale * (IconSize ? 0.9 : 0.8), linesize);
+  if (!night) addsun(cx - scale * 1.8, y - scale * 1.6, scale, IconSize);
 }
 
 void ScatteredClouds(int x, int y, bool IconSize, String IconName) {
   int scale = Small, linesize = 5;
-  if (IconName.endsWith("n")) addmoon(x, y, IconSize);
   y += 15;
   if (IconSize == LargeIcon) scale = Large;
   addcloud(x - (IconSize ? 35 : 0), y * (IconSize ? 0.75 : 0.93), scale / 2, linesize);
@@ -238,7 +240,6 @@ void ScatteredClouds(int x, int y, bool IconSize, String IconName) {
 
 void Rain(int x, int y, bool IconSize, String IconName) {
   int scale = Small, linesize = 5;
-  if (IconName.endsWith("n")) addmoon(x, y, IconSize);
   y += 15;
   if (IconSize == LargeIcon) scale = Large;
   addcloud(x, y, scale * (IconSize ? 1 : 0.75), linesize);
@@ -247,17 +248,15 @@ void Rain(int x, int y, bool IconSize, String IconName) {
 
 void ChanceRain(int x, int y, bool IconSize, String IconName) {
   int scale = Small, linesize = 5;
-  if (IconName.endsWith("n")) addmoon(x, y, IconSize);
   if (IconSize == LargeIcon) scale = Large;
   y += 15;
-  addsun(x - scale * 1.8, y - scale * 1.8, scale, IconSize);
+  addsunormoon(x - scale * 1.8, y - scale * 1.8, scale, IconSize, IconName);
   addcloud(x, y, scale * (IconSize ? 1 : 0.65), linesize);
   addrain(x, y, scale, IconSize);
 }
 
 void Thunderstorms(int x, int y, bool IconSize, String IconName) {
   int scale = Small, linesize = 5;
-  if (IconName.endsWith("n")) addmoon(x, y, IconSize);
   if (IconSize == LargeIcon) scale = Large;
   y += 5;
   addcloud(x, y, scale * (IconSize ? 1 : 0.75), linesize);
@@ -266,7 +265,6 @@ void Thunderstorms(int x, int y, bool IconSize, String IconName) {
 
 void Snow(int x, int y, bool IconSize, String IconName) {
   int scale = Small, linesize = 5;
-  if (IconName.endsWith("n")) addmoon(x, y, IconSize);
   if (IconSize == LargeIcon) scale = Large;
   addcloud(x, y, scale * (IconSize ? 1 : 0.75), linesize);
   addsnow(x, y, scale, IconSize);
@@ -274,9 +272,8 @@ void Snow(int x, int y, bool IconSize, String IconName) {
 
 void Mist(int x, int y, bool IconSize, String IconName) {
   int scale = Small, linesize = 5;
-  if (IconName.endsWith("n")) addmoon(x, y, IconSize);
   if (IconSize == LargeIcon) scale = Large;
-  addsun(x, y, scale * (IconSize ? 1 : 0.75), linesize);
+  addsunormoon(x, y, scale * (IconSize ? 1 : 0.75), IconSize, IconName);
   addfog(x, y, scale, linesize, IconSize);
 }
 
