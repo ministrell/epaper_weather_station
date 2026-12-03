@@ -5,6 +5,7 @@
 # Usage:
 #   sim/run.sh                 fetch live One Call 4.0 data, then render
 #   sim/run.sh --offline       re-render the last fetched data (sim/out/*.json)
+#   sim/run.sh --screen N      render screen N (0 = main, 1 = SwitchBot, 2 = marine); combine with --offline
 #
 # Live fetch needs an OpenWeatherMap key in $OWM_API_KEY or in sim/apikey (git-ignored).
 # Location/units default to the device's; override with SIM_LAT, SIM_LON, SIM_CITY, SIM_UNITS (M|I).
@@ -23,6 +24,17 @@ LON="${SIM_LON:--122.310532}"
 CITY="${SIM_CITY:-East Richmond Heights, CA}"
 UNITS="${SIM_UNITS:-M}"
 
+OFFLINE=0
+SCREEN=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --offline) OFFLINE=1 ;;
+    --screen) SCREEN="$2"; shift ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
 mkdir -p "$OUT" "$BUILD"
 
 if [[ ! -d "$EPD" || ! -d "$AJSON" ]]; then
@@ -30,7 +42,7 @@ if [[ ! -d "$EPD" || ! -d "$AJSON" ]]; then
   exit 1
 fi
 
-if [[ "${1:-}" != "--offline" ]]; then
+if [[ $OFFLINE == 0 ]]; then
   KEY="${OWM_API_KEY:-$(cat "$SIM/apikey" 2>/dev/null || true)}"
   if [[ -z "$KEY" ]]; then
     echo "No API key: set OWM_API_KEY or put it in sim/apikey." >&2
@@ -48,6 +60,20 @@ if [[ "${1:-}" != "--offline" ]]; then
     || { echo "4.0 daily fetch failed" >&2; : > "$OUT/1day.json"; }
   curl -sf -m 15 "https://api.openweathermap.org/data/3.0/onecall?$q&exclude=current,minutely,hourly,alerts" -o "$OUT/onecall30.json" \
     || { echo "3.0 daily fetch failed" >&2; : > "$OUT/onecall30.json"; }
+
+  if [[ $SCREEN == 2 ]]; then
+    # Marine screen sources, as fetched by fetchMarineData() in src/main.ino
+    curl -sf -m 20 "https://api.openweathermap.org/data/3.0/onecall?lat=37.8655&lon=-122.3155&appid=$KEY&units=metric&exclude=minutely,daily,alerts" \
+      -o "$OUT/marine_owm.json" || { echo "Fetch failed: marine OWM" >&2; exit 1; }
+    begin=$(TZ=America/Los_Angeles date -v-1d +%Y%m%d 2>/dev/null || TZ=America/Los_Angeles date -d yesterday +%Y%m%d)
+    noaa="https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?format=json&application=esp32-epaper-weather&time_zone=gmt"
+    curl -sf -m 20 "$noaa&station=9414816&product=predictions&datum=MLLW&interval=hilo&units=english&begin_date=$begin&range=96" \
+      -o "$OUT/tides.json" || { echo "Fetch failed: tides" >&2; : > "$OUT/tides.json"; }
+    curl -sf -m 20 "$noaa&station=9414863&product=water_temperature&date=latest&units=metric" \
+      -o "$OUT/water.json" || { echo "Fetch failed: water temperature" >&2; : > "$OUT/water.json"; }
+    curl -sf -m 20 -A "esp32-epaper-weather" "https://tgftp.nws.noaa.gov/data/forecasts/marine/coastal/pz/pzz530.txt" \
+      -o "$OUT/pzz530.txt" || { echo "Fetch failed: NWS" >&2; : > "$OUT/pzz530.txt"; }
+  fi
 fi
 
 # The LilyGo driver mixes drawing code with ESP32 hardware code; take only the pure
@@ -71,7 +97,7 @@ cc -O1 -w -c "${INC[@]}" "$BUILD/epd_draw.c" -o "$BUILD/epd_draw.o"
 cc -O1 -w -c "${INC[@]}" "$EPD/font.c" -o "$BUILD/font.o"
 c++ -std=c++17 -O1 -w "${INC[@]}" -DARDUINOJSON_ENABLE_ARDUINO_STREAM=1 -DARDUINOJSON_ENABLE_ARDUINO_STRING=1 \
   -DARDUINOJSON_ENABLE_STD_STREAM=0 -DARDUINOJSON_ENABLE_STD_STRING=1 \
-  "$SIM/sim_main.cpp" "$ROOT/src/renderer.cpp" "$ROOT/src/weather_decode.cpp" \
+  "$SIM/sim_main.cpp" "$ROOT/src/renderer.cpp" "$ROOT/src/weather_decode.cpp" "$ROOT/src/switchbot.cpp" "$ROOT/src/marine.cpp" \
   "$BUILD/epd_draw.o" "$BUILD/font.o" -lz -o "$BUILD/weather_sim"
 
-"$BUILD/weather_sim" "$OUT/screen.png" "$OUT/current.json" "$OUT/1h.json" "$OUT/1day.json" "$OUT/onecall30.json" "$CITY" "$UNITS"
+"$BUILD/weather_sim" "$OUT/screen.png" "$OUT/current.json" "$OUT/1h.json" "$OUT/1day.json" "$OUT/onecall30.json" "$CITY" "$UNITS" "$SCREEN"

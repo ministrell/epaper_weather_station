@@ -23,6 +23,7 @@
 #include "esp_adc_cal.h"
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <WiFi.h>
 #include <SPI.h>
 #include <time.h>
@@ -33,6 +34,9 @@
 #include "setup_mode.h"
 #include "settings.h"
 #include "weather_decode.h"
+#include "switchbot.h"
+#include "switchbot_scan.h"
+#include "marine.h"
 
 // Platform detection
 #ifdef ESP32_S3_PLATFORM
@@ -102,7 +106,29 @@ uint8_t *framebuffer;
 String  Time_str = "--:--:--";
 String  Date_str = "-- --- ----";
 int     wifi_signal, CurrentHour = 0, CurrentMin = 0, CurrentSec = 0, EventCnt = 0, vref = 1100;
-int     globalTimezoneOffset = 0;  // Timezone offset in seconds (positive = east of UTC)
+// Timezone offset in seconds (positive = east of UTC). Kept in RTC memory so screens that
+// don't call the weather API can still show local time after deep sleep.
+RTC_DATA_ATTR int globalTimezoneOffset = 0;
+
+// Screen shown on this wake (see Screen in renderer.h). Button 3 advances it; a timer
+// wake or power-on resets it to the main weather screen.
+RTC_DATA_ATTR uint8_t screenIndex = SCREEN_MAIN;
+bool buttonWake = false;
+
+// SwitchBot meters. The last readings stay in RTC memory so a sensor missed on one scan
+// still shows its previous value; they are cleared if the sensor list changes.
+#define SWITCHBOT_SCAN_SECONDS 10
+RTC_DATA_ATTR SwitchBotReading sbReadings[MAX_SWITCHBOT_SENSORS];
+RTC_DATA_ATTR char sbReadingsConfig[sizeof(((Settings *)0)->Sensors)];
+SwitchBotSensor sbSensors[MAX_SWITCHBOT_SENSORS];
+bool sbFresh[MAX_SWITCHBOT_SENSORS];
+int sbCount = 0;
+
+MarineData marine;
+
+#if !IS_ESP32_S3
+#define SCREEN_BUTTON_GPIO GPIO_NUM_34  // Button 3, active low, RTC-capable for ext0 wake
+#endif
 
 // Diagnostic info about the most recent weather-fetch failure, used by drawWeatherErrorScreen()
 // to show what actually went wrong instead of a generic "WiFi Connection Failed" message.
@@ -127,6 +153,8 @@ int obtainWeatherData(WiFiClient & client); // Returns: 0 = success, 1 = API key
 boolean UpdateLocalTime();
 void SetRTCTimeFromAPI(time_t apiTime, int timezoneOffset);
 void DisplayWeather();  // Main display function - adapted to use GUI layout
+void readSwitchBotSensors();
+void fetchMarineData();
 String ConvertUnixTime(int unix_time);
 uint32_t readBatteryVoltage();
 
@@ -146,7 +174,15 @@ void BeginSleep() {
   SleepTimer = secondsUntilNext + Delta; // Add compensation offset
   
   esp_sleep_enable_timer_wakeup(SleepTimer * 1000000LL); // Convert to microseconds
-  
+
+#if !IS_ESP32_S3
+  // Button 3 wakes the device to show the next screen. Wait for it to be released first,
+  // or a still-held button would wake the device again immediately.
+  pinMode(SCREEN_BUTTON_GPIO, INPUT);
+  for (int i = 0; i < 100 && digitalRead(SCREEN_BUTTON_GPIO) == LOW; i++) delay(20);
+  esp_sleep_enable_ext0_wakeup(SCREEN_BUTTON_GPIO, 0);
+#endif
+
   // Serial output (non-blocking, only if available)
 #if DEBUG_LEVEL
   if (Serial) {
@@ -520,7 +556,45 @@ void setup() {
   if (voltage > 3.2) {
     lowBatteryScreenShown = false; // Reset flag when battery is good
   }
-  
+
+  // Button 3 advances to the next screen; any other wake returns to the main screen.
+  buttonWake = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0);
+  screenIndex = buttonWake ? (screenIndex + 1) % SCREEN_COUNT : SCREEN_MAIN;
+#if DEBUG_LEVEL
+  if (Serial) {
+    Serial.printf("Wake by %s, screen %u\n", buttonWake ? "button" : "timer/reset", screenIndex);
+  }
+#endif
+
+  if (screenIndex != SCREEN_MAIN) {
+    // Secondary screens fetch their own data (not the OWM weather)
+    UpdateLocalTime();
+    wifi_signal = 0;
+    if (screenIndex == SCREEN_SWITCHBOT) readSwitchBotSensors();
+    if (screenIndex == SCREEN_MARINE) {
+      if (StartWiFi() != WL_CONNECTED) {
+        StopWiFi();
+        epd_poweron();
+        epd_clear();
+        drawWiFiErrorScreen();
+        epd_draw_grayscale_image(epd_full_screen(), framebuffer);
+        epd_poweroff_all();
+        BeginSleep();
+        return;
+      }
+      fetchMarineData();
+      StopWiFi();
+      UpdateLocalTime();
+    }
+    epd_poweron();
+    epd_clear();
+    DisplayWeather();
+    epd_draw_grayscale_image(epd_full_screen(), framebuffer);
+    epd_poweroff_all();
+    BeginSleep();
+    return;
+  }
+
   if (StartWiFi() == WL_CONNECTED) {
     // Validate and geocode location if needed (after setup mode has finished)
     // Returns: 0 = success, 1 = API key invalid (401), 2 = other error (invalid location, etc.)
@@ -578,7 +652,9 @@ void setup() {
     bool rtcSet = (now >= 946684800); // Unix timestamp for 2000-01-01
     
     bool WakeUp = false;
-    if (rtcSet) {
+    if (buttonWake) {
+      WakeUp = true; // The user asked for this screen - draw it even outside wake hours
+    } else if (rtcSet) {
       // RTC is set - check if current time is within wake hours
       UpdateLocalTime();
       
@@ -727,6 +803,106 @@ void setup() {
 }
 
 /**
+ * Scan for the configured SwitchBot meters and update sbReadings / sbFresh.
+ */
+void readSwitchBotSensors() {
+  sbCount = parseSwitchBotSensors(settings.Sensors, sbSensors, MAX_SWITCHBOT_SENSORS);
+  if (strcmp(sbReadingsConfig, settings.Sensors) != 0) {
+    memset(sbReadings, 0, sizeof(sbReadings));
+    for (int i = 0; i < MAX_SWITCHBOT_SENSORS; i++) sbReadings[i].battery = -1;
+    strncpy(sbReadingsConfig, settings.Sensors, sizeof(sbReadingsConfig) - 1);
+    sbReadingsConfig[sizeof(sbReadingsConfig) - 1] = '\0';
+  }
+  SwitchBotReading before[MAX_SWITCHBOT_SENSORS];
+  memcpy(before, sbReadings, sizeof(before));
+  int heard = scanSwitchBot(sbSensors, sbCount, sbReadings, SWITCHBOT_SCAN_SECONDS);
+  for (int i = 0; i < MAX_SWITCHBOT_SENSORS; i++) {
+    sbFresh[i] = i < sbCount && sbReadings[i].valid && sbReadings[i].seenAt != before[i].seenAt;
+  }
+#if DEBUG_LEVEL
+  if (Serial) {
+    Serial.printf("SwitchBot: heard %d of %d sensors\n", heard, sbCount);
+    for (int i = 0; i < sbCount; i++) {
+      Serial.printf("  %s: %s %.1fC %d%% bat %d rssi %d\n", sbSensors[i].label, sbFresh[i] ? "fresh" : "stale",
+                    sbReadings[i].tempC, sbReadings[i].humidity, sbReadings[i].battery, sbReadings[i].rssi);
+    }
+  }
+#else
+  (void)heard;
+#endif
+}
+
+/**
+ * GET a URL and hand the response body to `handle`. HTTP/1.0 so the body is never chunked
+ * (the decoders read the raw stream). HTTPS is used without certificate checks.
+ */
+static bool marineGet(const String &url, const char *label, std::function<bool(WiFiClient &)> handle) {
+  bool https = url.startsWith("https://");
+  WiFiClient plain;
+  WiFiClientSecure secure;
+  if (https) secure.setInsecure();
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(10000);
+  http.setUserAgent("esp32-epaper-weather");
+  bool ok = false;
+  if (https ? http.begin(secure, url) : http.begin(plain, url)) {
+    int code = http.GET();
+    ok = (code == HTTP_CODE_OK) && handle(http.getStream());
+#if DEBUG_LEVEL
+    if (Serial) Serial.printf("marine %s: HTTP %d, %s, free heap %u\n", label, code, ok ? "ok" : "FAILED", ESP.getFreeHeap());
+#endif
+    http.end();
+  }
+  return ok;
+}
+
+/**
+ * Fetch everything the marine screen needs into `marine`. Sources that fail are left
+ * empty and the screen says so; nothing here is fatal.
+ */
+void fetchMarineData() {
+  clearMarineData(marine);
+  String err;
+
+  // 1. OpenWeatherMap 3.0 for the marina point: time, sunset, hourly wind and temperature
+  marineGet(String("http://api.openweathermap.org/data/3.0/onecall?lat=") + MARINE_LAT + "&lon=" + MARINE_LON +
+                "&appid=" + settings.apikey + "&units=metric&exclude=minutely,daily,alerts",
+            "OWM", [&](WiFiClient &s) { return decodeMarineOwm(s, marine, err); });
+  if (marine.haveOwm) {
+    SetRTCTimeFromAPI(marine.now, marine.tzOffset);
+  } else {
+    marine.now = time(NULL);  // fall back to the RTC; without a sunset time this shows today
+    marine.tzOffset = globalTimezoneOffset;
+  }
+
+  // 2. NOAA tide predictions (high/low) around the shown day
+  bool tomorrow;
+  time_t dayStart = marineDayStart(marine, tomorrow);
+  const String noaa = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?format=json"
+                      "&application=esp32-epaper-weather&time_zone=gmt";
+  marineGet(noaa + "&station=" MARINE_TIDE_STATION "&product=predictions&datum=MLLW&interval=hilo&units=english"
+                   "&begin_date=" + marineTideBeginDate(dayStart) + "&range=96",
+            "tides", [&](WiFiClient &s) { return decodeNoaaTides(s, marine, err); });
+
+  // 3. NOAA water temperature (latest)
+  marineGet(noaa + "&station=" MARINE_WATER_STATION "&product=water_temperature&date=latest&units=metric",
+            "water", [&](WiFiClient &s) { return decodeNoaaWaterTemp(s, marine, err); });
+
+  // 4. NWS coastal waters text forecast (~1.2 KB)
+  marineGet(MARINE_NWS_ZONE_URL, "NWS", [&](WiFiClient &c) {
+    // Read until the server closes the connection (HTTP/1.0); readString() would wait out the timeout.
+    String text;
+    uint32_t start = millis();
+    while ((c.connected() || c.available()) && millis() - start < 10000 && text.length() < 8192) {
+      while (c.available()) text += (char)c.read();
+      delay(5);
+    }
+    return parseNwsCoastal(text.c_str(), marine);
+  });
+}
+
+/**
  * Main display function - renders complete weather information to framebuffer.
  * Layout includes: location/date, current conditions, 5-day forecast, 24-hour graph, and status bar.
  */
@@ -740,7 +916,20 @@ void DisplayWeather() {
   
   // Clear framebuffer to white
   memset(framebuffer, 0xFF, EPD_WIDTH * EPD_HEIGHT / 2);
-  
+
+  switch (screenIndex) {
+    case SCREEN_SWITCHBOT:
+      drawSwitchBotScreen(sbSensors, sbReadings, sbCount, sbFresh, time(NULL), Date_str);
+      drawStatusBar("", Time_str, wifi_signal, readBatteryVoltage());
+      return;
+    case SCREEN_MARINE:
+      drawMarineScreen(marine);
+      drawStatusBar("", Time_str, wifi_signal, readBatteryVoltage());
+      return;
+    default:
+      break;
+  }
+
   // Get current time from RTC for forecast day labels
   time_t now = time(NULL);
   struct tm *timeInfo = localtime(&now);

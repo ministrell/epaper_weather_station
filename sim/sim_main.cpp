@@ -5,7 +5,7 @@
  * (src/weather_decode.cpp) and renderer (src/renderer.cpp), drawing into a framebuffer
  * with the LilyGo EPD47 library's own drawing and font code, then saves it as a PNG.
  *
- * Usage: weather_sim <out.png> <current.json> <hourly.json> <daily-4.0.json> <onecall-3.0.json> <city> <M|I>
+ * Usage: weather_sim <out.png> <current.json> <hourly.json> <daily-4.0.json> <onecall-3.0.json> <city> <M|I> [screen]
  * Normally run via sim/run.sh, which fetches the JSON first.
  */
 #include <Arduino.h>
@@ -16,6 +16,9 @@
 #include "renderer.h"
 #include "settings.h"
 #include "weather_decode.h"
+#include "switchbot.h"
+#include "marine.h"
+#include <string>
 
 // ---- Globals the firmware defines in main.ino / settings.cpp ----
 GFXfont currentFont;
@@ -92,8 +95,8 @@ static bool writePng(const char *path) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 8) {
-    fprintf(stderr, "usage: %s <out.png> <current.json> <hourly.json> <daily-4.0.json> <onecall-3.0.json> <city> <M|I>\n", argv[0]);
+  if (argc != 8 && argc != 9) {
+    fprintf(stderr, "usage: %s <out.png> <current.json> <hourly.json> <daily-4.0.json> <onecall-3.0.json> <city> <M|I> [screen]\n", argv[0]);
     return 2;
   }
   setenv("TZ", "UTC", 1); // The device never sets a timezone: its localtime() is UTC
@@ -133,6 +136,80 @@ int main(int argc, char **argv) {
   memset(framebuffer, 0xFF, EPD_WIDTH * EPD_HEIGHT / 2);
 
   // Same draw sequence as DisplayWeather() in main.ino
+  const int screen = (argc == 9) ? atoi(argv[8]) : SCREEN_MAIN;
+  if (screen == SCREEN_SWITCHBOT) {
+    // Raw advertisements captured from the real meters on 2026-12-02 (tools/ble_probe),
+    // run through the firmware's decoder. SIM_SB_STALE=1 shows the second sensor as missed.
+    static const uint8_t mfr0[] = {0x69,0x09,0xB0,0xE9,0xFE,0xFD,0x16,0xDA,0xE2,0x60,0x09,0x93,0x38,0x00,0x0C};
+    static const uint8_t svc0[] = {0x34,0x00,0x60};
+    static const uint8_t mfr1[] = {0x69,0x09,0xEE,0xB3,0x03,0xC6,0x3E,0x31,0xE7,0x0E,0x08,0x8F,0x3C,0x00};
+    static const uint8_t svc1[] = {0x77,0xC0,0xD0};
+    SwitchBotSensor sensors[MAX_SWITCHBOT_SENSORS];
+    int n = parseSwitchBotSensors("B0:E9:FE:FD:16:DA=Eva's room;EE:B3:03:C6:3E:31=Outdoor", sensors, MAX_SWITCHBOT_SENSORS);
+    SwitchBotReading readings[MAX_SWITCHBOT_SENSORS] = {};
+    bool fresh[MAX_SWITCHBOT_SENSORS] = {};
+    const uint8_t *mfrs[] = {mfr0, mfr1}, *svcs[] = {svc0, svc1};
+    const size_t mfrLens[] = {sizeof(mfr0), sizeof(mfr1)};
+    for (int i = 0; i < 2; i++) {
+      uint8_t mac[6]; bool haveMac;
+      readings[i].battery = -1;
+      decodeSwitchBotAdvert(mfrs[i], mfrLens[i], svcs[i], 3, readings[i], mac, haveMac);
+      if (!haveMac || memcmp(mac, sensors[i].mac, 6) != 0) { fprintf(stderr, "MAC mismatch for sensor %d\n", i); return 1; }
+      readings[i].valid = true;
+      readings[i].rssi = -87;
+      readings[i].seenAt = sim_now;
+      fresh[i] = true;
+      printf("%s: %.1f C, %d%%, battery %d%%\n", sensors[i].label, readings[i].tempC, readings[i].humidity, readings[i].battery);
+    }
+    if (getenv("SIM_SB_STALE")) { fresh[1] = false; readings[1].seenAt = sim_now - 2 * 3600; }
+    drawSwitchBotScreen(sensors, readings, n, fresh, sim_now, dateStr);
+    drawStatusBar("", timeStr, 0, 4100);
+    if (!writePng(argv[1])) { fprintf(stderr, "cannot write %s\n", argv[1]); return 1; }
+    printf("wrote %s (screen %d)\n", argv[1], screen);
+    return 0;
+  }
+  if (screen == SCREEN_MARINE) {
+    // Fixtures saved next to the output PNG by sim/run.sh --screen 2
+    std::string dir(argv[1]);
+    dir = dir.substr(0, dir.find_last_of('/') + 1);
+    static MarineData m;
+    clearMarineData(m);
+    String err;
+    auto decodeMarine = [&](const char *name, bool (*fn)(Stream &, MarineData &, String &)) {
+      std::string path = dir + name;
+      FILE *f = fopen(path.c_str(), "rb");
+      if (!f) { printf("%s: missing\n", name); return; }
+      FileStream s(f);
+      err = "";
+      bool ok = fn(s, m, err);
+      fclose(f);
+      printf("%s: %s\n", name, ok ? "ok" : err.c_str());
+    };
+    decodeMarine("marine_owm.json", decodeMarineOwm);
+    decodeMarine("tides.json", decodeNoaaTides);
+    decodeMarine("water.json", decodeNoaaWaterTemp);
+    {
+      std::string path = dir + "pzz530.txt";
+      FILE *f = fopen(path.c_str(), "rb");
+      std::string text;
+      if (f) { char buf[1024]; size_t k; while ((k = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, k); fclose(f); }
+      printf("pzz530.txt: %s (%d periods)\n", parseNwsCoastal(text.c_str(), m) ? "ok" : "no periods", m.periodCount);
+    }
+    if (getenv("SIM_MARINE_NOW")) {  // e.g. test the "today" view; move sunset to that local day too
+      m.now = atol(getenv("SIM_MARINE_NOW"));
+      long dayNow = (long)((m.now + m.tzOffset) / 86400), daySunset = (long)((m.sunset + m.tzOffset) / 86400);
+      m.sunset += (time_t)(dayNow - daySunset) * 86400;
+    }
+    if (m.haveOwm) globalTimezoneOffset = m.tzOffset;
+    bool tomorrow;
+    marineDayStart(m, tomorrow);
+    printf("marine view: %s\n", tomorrow ? "tomorrow" : "today");
+    drawMarineScreen(m);
+    drawStatusBar("", timeStr, 0, 4100);
+    if (!writePng(argv[1])) { fprintf(stderr, "cannot write %s\n", argv[1]); return 1; }
+    printf("wrote %s (screen %d)\n", argv[1], screen);
+    return 0;
+  }
   time_t now = time(NULL);
   struct tm *timeInfo = localtime(&now);
   const int wifiSignal = -60;        // Simulated RSSI (dBm)

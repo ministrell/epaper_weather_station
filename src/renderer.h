@@ -4,6 +4,8 @@
 #include <Arduino.h>
 #include <time.h>
 #include "forecast_record.h"
+#include "switchbot.h"
+#include "marine.h"
 #include "epd_driver.h"
 
 // Display dimensions for LilyGo T5 4.7
@@ -16,7 +18,20 @@ typedef enum alignment {
   CENTER
 } alignment_t;
 
+// Screens cycled by button 3, in order
+enum Screen : uint8_t {
+  SCREEN_MAIN = 0,
+  SCREEN_SWITCHBOT = 1,
+  SCREEN_MARINE = 2,
+  SCREEN_COUNT
+};
+
 // Main rendering functions
+void drawScreenHeader(const String &title, const String &date);
+void drawPlaceholderScreen(const String &title, const String &date);
+void drawSwitchBotScreen(const SwitchBotSensor *sensors, const SwitchBotReading *readings, int count,
+                         const bool *fresh, time_t now, const String &date);
+void drawMarineScreen(const MarineData &m);
 void initDisplay();
 void powerOffDisplay();
 void drawCurrentConditions(Forecast_record_type *current, int wifi_signal);

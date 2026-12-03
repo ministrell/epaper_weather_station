@@ -29,6 +29,7 @@ const Settings defaultSettings = {
   60,                           // SleepDuration
   0,                            // WakeupHour
   24,                           // SleepHour
+  "B0:E9:FE:FD:16:DA=Eva's room;EE:B3:03:C6:3E:31=Outdoor",  // SwitchBot sensors
   SETTINGS_MAGIC                // magic
 };
 
@@ -98,6 +99,10 @@ bool loadSettings() {
   strncpy(settings.Units, unitsStr.c_str(), sizeof(settings.Units) - 1);
   settings.Units[sizeof(settings.Units) - 1] = '\0';
   
+  String sensorsStr = preferences.getString("Sensors", defaultSettings.Sensors);
+  strncpy(settings.Sensors, sensorsStr.c_str(), sizeof(settings.Sensors) - 1);
+  settings.Sensors[sizeof(settings.Sensors) - 1] = '\0';
+
   settings.SleepDuration = preferences.getLong("SleepDuration", defaultSettings.SleepDuration);
   settings.WakeupHour = preferences.getInt("WakeupHour", defaultSettings.WakeupHour);
   settings.SleepHour = preferences.getInt("SleepHour", defaultSettings.SleepHour);
@@ -143,6 +148,7 @@ void saveSettings() {
   preferences.putLong("SleepDuration", settings.SleepDuration);
   preferences.putInt("WakeupHour", settings.WakeupHour);
   preferences.putInt("SleepHour", settings.SleepHour);
+  preferences.putString("Sensors", settings.Sensors);
   preferences.putUInt("magic", SETTINGS_MAGIC);
   
   preferences.end();

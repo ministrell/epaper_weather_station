@@ -355,6 +355,10 @@ void runSetupMode() {
                   value.replace("%2B", "+");
                   value.replace("%2C", ",");
                   value.replace("%2F", "/");
+                  value.replace("%3A", ":");
+                  value.replace("%3B", ";");
+                  value.replace("%3D", "=");
+                  value.replace("%27", "'");
                   return value;
                 };
                 
@@ -370,6 +374,7 @@ void runSetupMode() {
                 String frequency = extractParam(header, "frequency");
                 String startHour = extractParam(header, "startHour");
                 String stopHour = extractParam(header, "stopHour");
+                String sensors = extractParam(header, "sensors");
                 
                 // Print all received values to serial
 #if DEBUG_LEVEL
@@ -583,6 +588,9 @@ void runSetupMode() {
                 settings.SleepDuration = sleepDuration;
                 settings.WakeupHour = wakeupHour;
                 settings.SleepHour = sleepHour;
+
+                strncpy(settings.Sensors, sensors.c_str(), sizeof(settings.Sensors) - 1);
+                settings.Sensors[sizeof(settings.Sensors) - 1] = '\0';
                 
                 if (useCustomCoordinates) {
                   // Custom coordinates provided - use them directly and skip geocoding.
@@ -823,6 +831,15 @@ void runSetupMode() {
                 client.println("</select>");
                 client.println("</div>");
                 
+                // SwitchBot sensors
+                client.println("<div class=\"input-group\">");
+                client.println("<label for=\"sensors\">SwitchBot Sensors:</label>");
+                client.print("<input type=\"text\" id=\"sensors\" name=\"sensors\" maxlength=\"159\" value=\"");
+                client.print(escapeHtml(String(settings.Sensors)));
+                client.println("\" placeholder=\"B0:E9:FE:FD:16:DA=Living room\">");
+                client.println("<div class=\"help-text\">MAC=Label pairs separated by ';' (up to 4). The MAC is under device info in the SwitchBot app.</div>");
+                client.println("</div>");
+
                 // Save and Reboot button (at the bottom)
                 client.println("<button type=\"submit\" class=\"button\">Save and Reboot</button>");
                 client.println("</form>");

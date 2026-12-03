@@ -1,14 +1,20 @@
 # Plan: button-cycled screens (marine forecast, SwitchBot temperatures)
 
-Status: planned, not started. Written 2026-12-02.
+Status (2026-12-02): all three parts are done and tested on the device, on branch `extra-screens`.
+
+Changes from this plan made during implementation:
+- **NWS wind text** comes from the plain-text product `https://tgftp.nws.noaa.gov/data/forecasts/marine/coastal/pz/pzz530.txt` (about 1.2 KB, with advisory headlines). The `api.weather.gov` zone JSON is about 360 KB because it includes the zone polygon.
+- **Tides** are requested with `time_zone=gmt`, `begin_date` = the day before, and `range=96`, so the curve has events on both sides of the 06:00–20:00 window. The curve is cosine-interpolated between the high and low points.
+- **IRAM:** WiFi + BLE + the EPD driver overflowed IRAM by about 3 KB. `scripts/iram_trim.py` generates a patched `sections.ld` that moves the libc time functions to flash, leaving about 5.9 KB of IRAM free.
+- **Measured wake times:** main 4–5 s, SwitchBot about 13 s (BLE scan up to 10 s), marine about 7 s.
 
 ## Goal
 
 Button 3 cycles the display between:
 
 1. **Main weather** (the current screen)
-2. **Marine forecast for Berkeley Marina**: tides, wind and temperature. After local sunset it shows **tomorrow's** forecast instead of today's.
-3. **SwitchBot thermometers**: temperatures (and humidity) read over Bluetooth LE from SwitchBot meters.
+2. **SwitchBot thermometers**: temperatures (and humidity) read over Bluetooth LE from SwitchBot meters.
+3. **Marine forecast for Berkeley Marina**: tides, wind and temperature. After local sunset it shows **tomorrow's** forecast instead of today's.
 
 ## Where things stand (end of 2026-12-02 session)
 
@@ -65,7 +71,11 @@ Data sources were checked live on 2026-12-02. All are free and need no API key.
 - SwitchBot meters advertise readings in BLE advertisements, so the device can read them without pairing, the hub, or the cloud.
 - Meter and Meter Plus: service data for UUID `0xFD3D` (older firmware: `0x0D00`), sent in the **scan response**, so the scan must be **active**. Decoding per the community-documented format: `temp = (b[4] & 0x7F) + (b[3] & 0x0F) / 10.0`, negative if `b[4] & 0x80 == 0`, `humidity = b[5] & 0x7F`, `battery = b[2] & 0x7F`.
 - Outdoor Meter and newer models: manufacturer data with company ID `0x0969`, with temperature and humidity at bytes 8–10.
-- **Verify both formats against your actual devices before relying on them.**
+- **Confirmed on the real devices on 2026-12-02** with `tools/ble_probe/`, a standalone NimBLE scan sketch. With an active scan, both devices report manufacturer data (company `0x0969`) and `0xFD3D` service data. A passive scan hasn't been tested.
+  - Meter Pro `B0:E9:FE:FD:16:DA` sent: mfr `69 09 B0 E9 FE FD 16 DA E2 60 09 93 38 00 0C`, svc `34 00 60`.
+  - Outdoor Meter `EE:B3:03:C6:3E:31` (svc type `0x77`, not configured yet) sent: mfr `69 09 EE B3 03 C6 3E 31 E7 0E 08 8F 3C 00`, svc `77 C0 D0`.
+  - Decoding, with `m` = manufacturer data *including* the 2-byte company ID: `temp = (m[11] & 0x7F) + (m[10] & 0x0F) / 10.0`, negative if `!(m[11] & 0x80)`; `humidity = m[12] & 0x7F`; `battery = svc[2] & 0x7F`.
+  - Results: Meter Pro 19.9 °C, 56 %, battery 96 %. Outdoor 15.8 °C, 60 %, battery 80 %. Both had RSSI around −85 to −90 at the device.
 
 **On the device:**
 - Use the **NimBLE-Arduino** library rather than Bluedroid; it uses much less flash and RAM.
@@ -82,13 +92,15 @@ Data sources were checked live on 2026-12-02. All are free and need no API key.
 - (4) Which SwitchBot models, how many, and what MAC addresses and labels? The SwitchBot app shows the MAC under device info. Or the device could scan once and list what it finds.
 - (5) Read the meters on every wake, or only when that screen is showing?
 
-## Open questions summary
+## Decisions (answered 2026-12-02)
 
-1. On a timer wake, return to the main screen or stay on the selected one?
-2. Marine units (knots/feet/°C)?
-3. Time window for the marine wind and temperature graph?
-4. SwitchBot models, MAC addresses and labels?
-5. Read SwitchBot on every wake or only for its screen?
+1. A timer wake returns to the main screen. A button wake always draws, even outside wake hours.
+2. Marine units: knots and feet, temperatures in °C.
+3. Marine wind and temperature graph: 06:00–20:00.
+4. One sensor to start: SwitchBot **Meter Pro**, label "Eva's room", MAC `B0:E9:FE:FD:16:DA`. Check its advertisement format on the device (it is probably the `0x0969` manufacturer-data format).
+5. Read the SwitchBot meter only when its screen is showing.
+
+**Screen order:** 0 = main weather, 1 = SwitchBot, 2 = marine.
 
 ## Simulator
 

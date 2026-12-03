@@ -32,6 +32,9 @@ struct Settings {
   long SleepDuration;  // Sleep duration in minutes
   int WakeupHour;     // Start of wake hours (0-23)
   int SleepHour;       // End of wake hours (1-23, or 24 for "never sleep"/always wake)
+
+  // SwitchBot meters for the thermometer screen: "MAC=Label;MAC=Label"
+  char Sensors[160];
   
   // Magic number to verify EEPROM data is valid
   uint32_t magic;

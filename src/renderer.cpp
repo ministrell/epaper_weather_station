@@ -1078,6 +1078,333 @@ void drawStatusBar(const String &statusStr, const String &refreshTimeStr, int rs
  * Displays "Low Battery" message centered on white background.
  * Called when battery voltage is at or below 3.2V.
  */
+/**
+ * Header for secondary screens: title top left, date top right, rule underneath.
+ */
+void drawScreenHeader(const String &title, const String &date) {
+  setFont(OpenSans18B);
+  drawString(7, 0, title, LEFT, Black);
+  setFont(OpenSans12B);
+  drawString(DISP_WIDTH - 7, 10, date, RIGHT, Black);
+  drawFastHLine(0, 50, DISP_WIDTH, Black);
+}
+
+/**
+ * Stand-in for a screen that isn't implemented yet.
+ */
+void drawPlaceholderScreen(const String &title, const String &date) {
+  drawScreenHeader(title, date);
+  setFont(OpenSans18B);
+  drawString(DISP_WIDTH / 2, DISP_HEIGHT / 2 - 20, "Coming soon", CENTER, DarkGrey);
+}
+
+static String formatLocalClock(time_t utc) {
+  time_t local = utc + globalTimezoneOffset;
+  struct tm *t = gmtime(&local);
+  char buf[16];
+  if (String(settings.Units) == "M") {
+    strftime(buf, sizeof(buf), "%H:%M", t);
+  } else {
+    strftime(buf, sizeof(buf), "%I:%M %p", t);
+    if (buf[0] == '0') memmove(buf, buf + 1, strlen(buf));
+  }
+  return String(buf);
+}
+
+/**
+ * SwitchBot thermometer screen: one tile per configured sensor.
+ * fresh[i] is true if sensor i was heard on this wake; otherwise its last reading (if any)
+ * is shown greyed with the time it was last seen.
+ */
+void drawSwitchBotScreen(const SwitchBotSensor *sensors, const SwitchBotReading *readings, int count,
+                         const bool *fresh, time_t now, const String &date) {
+  drawScreenHeader("Thermometers", date);
+  if (count <= 0) {
+    setFont(OpenSans18B);
+    drawString(DISP_WIDTH / 2, DISP_HEIGHT / 2 - 40, "No sensors configured", CENTER, Black);
+    setFont(OpenSans12B);
+    drawString(DISP_WIDTH / 2, DISP_HEIGHT / 2 + 10, "Add them in setup mode (hold buttons 2 + 4 at boot)", CENTER, DarkGrey);
+    return;
+  }
+
+  const bool metric = String(settings.Units) == "M";
+  const int margin = 10, gap = 12, top = 62, height = 438;
+  const int w = (DISP_WIDTH - 2 * margin - (count - 1) * gap) / count;
+
+  for (int i = 0; i < count; i++) {
+    const int x = margin + i * (w + gap);
+    const int cx = x + w / 2;
+    const SwitchBotReading &r = readings[i];
+    const uint8_t ink = fresh[i] ? Black : Grey;
+
+    drawRect(x, top, w, height, Black);
+    drawRect(x + 1, top + 1, w - 2, height - 2, Black);
+
+    setFont(OpenSans18B);
+    drawString(cx, top + 14, sensors[i].label, CENTER, Black);
+    drawFastHLine(x + 20, top + 62, w - 40, LightGrey);
+
+    if (!r.valid) {
+      setFont(OpenSans18B);
+      drawString(cx, top + 180, "No reading", CENTER, Grey);
+      setFont(OpenSans12B);
+      drawString(cx, top + height - 50, "Not found", CENTER, DarkGrey);
+      continue;
+    }
+
+    // Temperature: big number with a small unit to its right
+    float t = metric ? r.tempC : r.tempC * 9.0f / 5.0f + 32.0f;
+    String tStr = String(t, 1);
+    String uStr = metric ? "°C" : "°F";
+    setFont(OpenSans24B);
+    int tw = getStringWidth(tStr);
+    setFont(OpenSans12B);
+    int uw = getStringWidth(uStr);
+    int tx = cx - (tw + 8 + uw) / 2;
+    setFont(OpenSans24B);
+    drawString(tx, top + 95, tStr, LEFT, ink);
+    setFont(OpenSans12B);
+    drawString(tx + tw + 8, top + 92, uStr, LEFT, ink);
+
+    // Humidity
+    setFont(OpenSans12B);
+    drawString(cx, top + 180, TXT_HUMIDITY, CENTER, DarkGrey);
+    setFont(OpenSans24B);
+    drawString(cx, top + 235, String(r.humidity) + "%", CENTER, ink);
+
+    // Battery and signal
+    setFont(OpenSans12B);
+    String info = (r.battery >= 0 ? "Battery " + String(r.battery) + "%" : String("Battery --"));
+    if (fresh[i]) info += "   " + String(r.rssi) + " dBm";
+    drawString(cx, top + height - 95, info, CENTER, DarkGrey);
+
+    // When the reading was taken
+    String seen = fresh[i] ? "Updated " + formatLocalClock(r.seenAt)
+                           : "Not found - last seen " + formatLocalClock(r.seenAt);
+    if (!fresh[i] && now - r.seenAt > 20 * 3600) seen = "Not found - last seen over a day ago";
+    drawString(cx, top + height - 50, seen, CENTER, fresh[i] ? DarkGrey : Black);
+  }
+}
+
+// ---- Marine screen ----
+
+// Word-wrap `text` into lines no wider than maxWidth pixels (current font). Returns lines drawn.
+static int drawWrapped(int x, int y, const String &text, int maxWidth, int maxLines, int lineSpacing) {
+  int lines = 0;
+  int pos = 0;
+  const int n = text.length();
+  while (pos < n && lines < maxLines) {
+    while (pos < n && text[pos] == ' ') pos++;
+    int lineEnd = pos, lastFit = -1;
+    // Grow word by word while it fits
+    while (lineEnd <= n) {
+      int nextSpace = text.indexOf(' ', lineEnd + 1);
+      int candidate = (nextSpace < 0) ? n : nextSpace;
+      if (getStringWidth(text.substring(pos, candidate)) > maxWidth) break;
+      lastFit = candidate;
+      if (candidate >= n) break;
+      lineEnd = candidate;
+    }
+    if (lastFit < 0) lastFit = min(n, pos + 20);  // a single overlong word
+    String line = text.substring(pos, lastFit);
+    if (lines == maxLines - 1 && lastFit < n) {
+      while (line.length() && getStringWidth(line + "...") > maxWidth) {
+        int sp = line.lastIndexOf(' ');
+        line = sp > 0 ? line.substring(0, sp) : line.substring(0, line.length() - 1);
+      }
+      line += "...";
+    }
+    drawString(x, y + lines * lineSpacing, line, LEFT, Black);
+    lines++;
+    pos = lastFit;
+  }
+  return lines;
+}
+
+static String marineHourLabel(int hour) {
+  if (String(settings.Units) == "M") return (hour < 10 ? "0" : "") + String(hour);
+  int h12 = hour % 12 == 0 ? 12 : hour % 12;
+  return String(h12) + (hour < 12 ? "a" : "p");
+}
+
+static void drawDashedVLine(int x, int y0, int y1, uint8_t color) {
+  for (int y = y0; y < y1; y += 8) drawFastVLine(x, y, min(4, y1 - y), color);
+}
+
+static void drawThickPolyline(const int *xs, const int *ys, int n, uint8_t color) {
+  for (int i = 0; i + 1 < n; i++) {
+    drawLine(xs[i], ys[i], xs[i + 1], ys[i + 1], color);
+    drawLine(xs[i], ys[i] + 1, xs[i + 1], ys[i + 1] + 1, color);
+    drawLine(xs[i], ys[i] - 1, xs[i + 1], ys[i + 1] - 1, color);
+  }
+}
+
+/**
+ * Marine forecast for Berkeley Marina: tide curve, hourly wind and air temperature for
+ * 06:00-20:00 and the NWS coastal waters text. Shows tomorrow once today's sunset has passed.
+ */
+void drawMarineScreen(const MarineData &m) {
+  bool tomorrow = false;
+  time_t dayStart = m.now ? marineDayStart(m, tomorrow) : 0;
+
+  // Header: which day, and its date
+  String dateStr = "";
+  if (dayStart) {
+    time_t noonLocal = dayStart + m.tzOffset + 12 * 3600;
+    struct tm *t = gmtime(&noonLocal);
+    char buf[40];
+    strftime(buf, sizeof(buf), "%A, %B %d", t);
+    dateStr = buf;
+    dateStr.replace(" 0", " ");
+  }
+  drawScreenHeader(String("Berkeley Marina - ") + (tomorrow ? "Tomorrow" : "Today"), dateStr);
+
+  const int X0 = 95, X1 = 930;
+  const time_t winStart = dayStart + MARINE_DAY_START_HOUR * 3600;
+  const time_t winEnd = dayStart + MARINE_DAY_END_HOUR * 3600;
+  const float pxPerSec = (float)(X1 - X0) / (float)(winEnd - winStart);
+  auto xAt = [&](time_t t) { return X0 + (int)round((t - winStart) * pxPerSec); };
+  const bool showNow = dayStart && !tomorrow && m.now > winStart && m.now < winEnd;
+
+  // ---------- Tide ----------
+  const int TY0 = 84, TY1 = 214, TPAD = 24;
+  setFont(OpenSans12B);
+  drawString(7, 56, "Tide (ft)", LEFT, Black);
+  if (m.haveWater) {
+    drawString(DISP_WIDTH - 7, 56, "Water " + String(m.waterTempC, 1) + "°C (Richmond)", RIGHT, Black);
+  }
+
+  float lo = 1e9, hi = -1e9, h;
+  for (time_t t = winStart; dayStart && t <= winEnd; t += 600) {
+    if (tideHeightAt(m, t, h)) { lo = min(lo, h); hi = max(hi, h); }
+  }
+  if (lo > hi) {
+    setFont(OpenSans12B);
+    drawString(DISP_WIDTH / 2, (TY0 + TY1) / 2 - 10, "Tide predictions unavailable", CENTER, Black);
+  } else {
+    lo = floorf(lo);
+    hi = ceilf(hi);
+    if (hi - lo < 2) hi = lo + 2;
+    auto yAt = [&](float ft) { return TY1 - TPAD - (int)round((ft - lo) / (hi - lo) * (TY1 - TY0 - 2 * TPAD)); };
+
+    // Grid and axis labels
+    setFont(OpenSans10B);
+    const float tideStep = (hi - lo) > 6 ? 3 : (hi - lo) > 3 ? 2 : 1;
+    for (float v = lo; v <= hi + 0.01f; v += tideStep) {
+      int y = yAt(v);
+      for (int x = X0; x < X1; x += 6) drawPixel(x, y, Grey);
+      drawString(X0 - 8, y - 9, String((int)v), RIGHT, Black);
+    }
+
+    // Shaded area and curve
+    int xs[200], ys[200], n = 0;
+    for (int x = X0; x <= X1 && n < 200; x += 5) {
+      time_t t = winStart + (time_t)((x - X0) / pxPerSec);
+      if (!tideHeightAt(m, t, h)) continue;
+      xs[n] = x;
+      ys[n] = yAt(h);
+      drawFastVLine(x, ys[n], TY1 - ys[n], LightGrey);
+      n++;
+    }
+    drawThickPolyline(xs, ys, n, Black);
+    drawFastHLine(X0, TY1, X1 - X0, Black);
+
+    // High/low labels
+    setFont(OpenSans10B);
+    for (int i = 0; i < m.tideCount; i++) {
+      const TideEvent &e = m.tides[i];
+      if (e.t < winStart || e.t > winEnd) continue;
+      int x = xAt(e.t), y = yAt(e.ft);
+      fillCircle(x, y, 5, Black);
+      String label = String(e.high ? "H " : "L ") + String(e.ft, 1) + " ft  " + formatLocalClock(e.t);
+      int w = getStringWidth(label);
+      int lx = constrain(x - w / 2, X0, X1 - w);
+      drawString(lx, e.high ? y - 30 : y + 10, label, LEFT, Black);
+    }
+  }
+
+  // ---------- Wind and air temperature ----------
+  const int WY0 = 300, WY1 = 388;
+  setFont(OpenSans12B);
+  drawString(7, 224, "Wind (kt)", LEFT, Black);
+  setFont(OpenSans10B);
+  drawString(DISP_WIDTH - 7, 228, "black: speed   grey: gusts", RIGHT, Black);
+
+  int hx[MARINE_MAX_HOURS], hy[MARINE_MAX_HOURS], gy[MARINE_MAX_HOURS], hn = 0;
+  float maxKt = 10;
+  for (int i = 0; i < m.hourCount; i++) {
+    const MarineHour &mh = m.hours[i];
+    if (mh.t >= winStart && mh.t <= winEnd) maxKt = max(maxKt, max(mh.gustKt, mh.windKt));
+  }
+  const float topKt = ceilf(maxKt / 5.0f) * 5.0f;
+  auto kAt = [&](float kt) { return WY1 - (int)round(kt / topKt * (WY1 - WY0)); };
+
+  if (!m.haveOwm) {
+    setFont(OpenSans12B);
+    drawString(DISP_WIDTH / 2, (WY0 + WY1) / 2 - 10, "Wind forecast unavailable", CENTER, Black);
+  } else {
+    setFont(OpenSans10B);
+    for (float v = 0; v <= topKt + 0.01f; v += (topKt > 20 ? 10 : 5)) {
+      int y = kAt(v);
+      for (int x = X0; x < X1; x += 6) drawPixel(x, y, Grey);
+      drawString(X0 - 8, y - 9, String((int)v), RIGHT, Black);
+    }
+    for (int i = 0; i < m.hourCount; i++) {
+      const MarineHour &mh = m.hours[i];
+      if (mh.t < winStart || mh.t > winEnd) continue;
+      int x = xAt(mh.t);
+      hx[hn] = x;
+      hy[hn] = kAt(mh.windKt);
+      gy[hn] = kAt(mh.gustKt);
+      hn++;
+      // Arrow (pointing where the wind goes) and speed above the chart
+      drawWindArrow(x, 254, 30, mh.windDeg, Black);
+      drawString(x, 271, String((int)round(mh.windKt)), CENTER, Black);
+    }
+    drawThickPolyline(hx, gy, hn, Grey);
+    drawThickPolyline(hx, hy, hn, Black);
+    for (int i = 0; i < hn; i++) fillCircle(hx[i], hy[i], 3, Black);
+  }
+  drawFastHLine(X0, WY1, X1 - X0, Black);
+
+  // Hour labels and air temperature every 2 hours
+  setFont(OpenSans10B);
+  drawString(7, 418, "Air °C", LEFT, Black);
+  for (int hr = MARINE_DAY_START_HOUR; hr <= MARINE_DAY_END_HOUR; hr += 2) {
+    time_t t = dayStart + hr * 3600;
+    int x = xAt(t);
+    drawString(x, 394, marineHourLabel(hr), CENTER, Black);
+    for (int i = 0; i < m.hourCount; i++) {
+      if (m.hours[i].t == t) drawString(x, 418, String((int)round(m.hours[i].tempC)), CENTER, Black);
+    }
+    drawDashedVLine(x, TY0, TY1, LightGrey);
+    drawDashedVLine(x, WY0, WY1, LightGrey);
+  }
+  if (showNow) {
+    drawDashedVLine(xAt(m.now), TY0, TY1, Black);
+    drawDashedVLine(xAt(m.now), WY0, WY1, Black);
+  }
+
+  // ---------- NWS coastal waters forecast ----------
+  drawFastHLine(0, 442, DISP_WIDTH, LightGrey);
+  int y = 448, linesLeft = 3;
+  if (m.headline[0]) {
+    setFont(OpenSans10B);
+    linesLeft -= drawWrapped(7, y, String("!! ") + m.headline, DISP_WIDTH - 14, 1, 21);
+    y += 21;
+  }
+  int pi = marinePeriodIndex(m, tomorrow);
+  if (pi < 0) {
+    setFont(OpenSans10B);
+    drawWrapped(7, y, "NWS marine forecast unavailable", DISP_WIDTH - 14, 1, 21);
+  } else {
+    String text = String(m.periods[pi].name) + ": " + m.periods[pi].text;
+    if (pi + 1 < m.periodCount) text += "   " + String(m.periods[pi + 1].name) + ": " + m.periods[pi + 1].text;
+    setFont(OpenSans10B);
+    drawWrapped(7, y, text, DISP_WIDTH - 14, linesLeft, 21);
+  }
+}
+
 void drawLowBatteryScreen() {
   // Ensure framebuffer is white
   memset(framebuffer, 0xFF, EPD_WIDTH * EPD_HEIGHT / 2);
