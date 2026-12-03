@@ -544,9 +544,13 @@ void drawCurrentConditions(Forecast_record_type *current, int wifi_signal) {
   drawString(detailsX, gridY + 28, dataStr, LEFT, Black);
 }
 
+// A day only counts as rainy with at least this much total rain (OWM reports mm regardless of
+// units). Below it - e.g. 0.5 mm of drizzle in an otherwise clear day - show the sky instead.
+#define MIN_RAINY_DAY_MM 1.0
+
 /**
  * Determine appropriate weather icon based on daily conditions.
- * Priority: snow > thunderstorm > rain > cloud cover.
+ * Fallback when the API gives no icon, or gives a rain icon for a negligible amount of rain. Priority: snow > rain > cloud cover.
  * 
  * @param avgCloudCover Average cloud cover percentage (0-100)
  * @param maxPop Maximum probability of precipitation (0.0-1.0)
@@ -563,23 +567,19 @@ String getIconFromCloudCover(int avgCloudCover, float maxPop, float totalRainfal
     return String("13") + dayNight;
   }
   
-  // Priority 2: Thunderstorm (icon 11) - high probability or heavy rain
-  if (maxPop > 0.5 || totalRainfall > 2.0) {
-    return String("11") + dayNight;
-  }
-  
-  // Priority 3: Rain (icon 10) - moderate probability or light rain
-  if (maxPop > 0.3 || totalRainfall > 0.5) {
+  // Rain (icon 10). Thunderstorms can't be inferred from rain amount/probability,
+  // so this fallback never picks icon 11 - only the API's own icon can.
+  if (totalRainfall >= MIN_RAINY_DAY_MM) {
     return String("10") + dayNight;
   }
   
   // Priority 4: Cloud cover determines icon
   if (avgCloudCover <= 10) {
     return String("01") + dayNight; // Clear sky
-  } else if (avgCloudCover <= 25) {
-    return String("02") + dayNight; // Few clouds
   } else if (avgCloudCover <= 50) {
-    return String("03") + dayNight; // Scattered clouds
+    // Partly cloudy: sun + cloud. OWM's "03" (scattered) is drawn as a plain cloud,
+    // which reads as overcast for what is still a mostly sunny day.
+    return String("02") + dayNight;
   } else if (avgCloudCover <= 75) {
     return String("04") + dayNight; // Broken clouds
   } else {
@@ -683,10 +683,10 @@ void drawForecast(Forecast_record_type *forecast, int num_forecasts, tm *timeInf
   for (int day = 0; day < dayCount; day++) {
     int x = forecastXStart + (day * forecastWidth);
     
-    // dailyForecasts[day].dayTime is a UTC timestamp from the API - convert to local
-    // time before reading day-of-week or hour, same as the outlook graph's x-axis labels do.
-    time_t dayTimeLocal = dailyForecasts[day].dayTime + globalTimezoneOffset;
-    struct tm *dayTm = gmtime(&dayTimeLocal);
+    // One Call 4.0 daily dt is 00:00 UTC of the forecast's calendar date, so read it as UTC.
+    // Adding the timezone offset would shift it to the previous day west of Greenwich.
+    time_t dayTime = dailyForecasts[day].dayTime;
+    struct tm *dayTm = gmtime(&dayTime);
 
     // Get day of week from the day's timestamp
     setFont(OpenSans12B);
@@ -694,18 +694,20 @@ void drawForecast(Forecast_record_type *forecast, int num_forecasts, tm *timeInf
     strftime(dayBuffer, sizeof(dayBuffer), "%a", dayTm);
     drawString(x + forecastWidth / 2, forecastY - 110, dayBuffer, CENTER, Black);
 
-    // Determine day/night icon based on first period's hour (6 AM - 6 PM = day)
-    int hour = dayTm->tm_hour;
-    bool isDay = (hour >= 6 && hour < 18);
-    
-    // Get icon based on average cloud cover and precipitation
-    String dayIcon = getIconFromCloudCover(
-      dailyForecasts[day].totalCloudCover,
-      dailyForecasts[day].maxPop,
-      dailyForecasts[day].totalRainfall,
-      dailyForecasts[day].totalSnowfall,
-      isDay
-    );
+    // Prefer the API's own condition icon; fall back to deriving one from cloud cover/precip.
+    // A rain/shower icon for a near-dry day (drizzle) falls back to the cloud-cover icon too.
+    String dayIcon = forecast[dailyForecasts[day].firstPeriodIndex].Icon;
+    bool negligibleRain = (dayIcon.startsWith("09") || dayIcon.startsWith("10")) &&
+                          dailyForecasts[day].totalRainfall < MIN_RAINY_DAY_MM;
+    if (dayIcon.length() == 0 || negligibleRain) {
+      dayIcon = getIconFromCloudCover(
+        dailyForecasts[day].totalCloudCover,
+        dailyForecasts[day].maxPop,
+        dailyForecasts[day].totalRainfall,
+        dailyForecasts[day].totalSnowfall,
+        true
+      );
+    }
     
     // Weather icon - small size
     DisplayConditionsSection(x + forecastWidth / 2, forecastY - 40, dayIcon, SmallIcon);
