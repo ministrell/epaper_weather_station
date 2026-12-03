@@ -8,6 +8,15 @@ Changes from this plan made during implementation:
 - **IRAM:** WiFi + BLE + the EPD driver overflowed IRAM by about 3 KB. `scripts/iram_trim.py` generates a patched `sections.ld` that moves the libc time functions to flash, leaving about 5.9 KB of IRAM free.
 - **Measured wake times:** main 4–5 s, SwitchBot about 13 s (BLE scan up to 10 s), marine about 7 s.
 
+## Evening mode (branch `evening-mode`)
+
+- **19:00–24:00 local:** the thermometers are the home screen.
+  - Screen order: SwitchBot → main → marine.
+  - The device wakes every 10 minutes (`EVENING_START_HOUR`, `EVENING_END_HOUR` and `EVENING_INTERVAL_MIN` in `main.ino`).
+- **Before the evening:** the sleep is cut short so the device wakes at 19:00 even when `SleepDuration` doesn't line up with it.
+- **At midnight:** the timer wake goes back to the main screen. `shownScreen` (RTC) forces a main-screen redraw even outside wake hours, so a secondary screen never stays up overnight.
+- **Estimated battery cost:** about 30 scans a night, roughly 10 mAh a day.
+
 ## Goal
 
 Button 3 cycles the display between:

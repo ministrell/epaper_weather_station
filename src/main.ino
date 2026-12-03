@@ -111,9 +111,37 @@ int     wifi_signal, CurrentHour = 0, CurrentMin = 0, CurrentSec = 0, EventCnt =
 RTC_DATA_ATTR int globalTimezoneOffset = 0;
 
 // Screen shown on this wake (see Screen in renderer.h). Button 3 advances it; a timer
-// wake or power-on resets it to the main weather screen.
+// wake or power-on resets it to the home screen (main weather, or the thermometers in
+// the evening).
 RTC_DATA_ATTR uint8_t screenIndex = SCREEN_MAIN;
+// Screen currently on the panel (0xFF = an error screen or nothing yet). Lets a timer
+// wake outside wake hours still replace a secondary screen with the main one.
+RTC_DATA_ATTR uint8_t shownScreen = 0xFF;
 bool buttonWake = false;
+
+// Evening mode: from EVENING_START_HOUR until EVENING_END_HOUR (local time) the
+// thermometers are the home screen, weather moves to #2, and the device wakes every
+// EVENING_INTERVAL_MIN minutes to re-read the meters.
+#define EVENING_START_HOUR   19
+#define EVENING_END_HOUR     24
+#define EVENING_INTERVAL_MIN 10
+static const uint8_t DAY_ORDER[SCREEN_COUNT]     = {SCREEN_MAIN, SCREEN_SWITCHBOT, SCREEN_MARINE};
+static const uint8_t EVENING_ORDER[SCREEN_COUNT] = {SCREEN_SWITCHBOT, SCREEN_MAIN, SCREEN_MARINE};
+
+static bool isEveningHour(int hour) {
+  return hour >= EVENING_START_HOUR && hour < EVENING_END_HOUR;
+}
+
+// Screen to show on this wake: the next one in the current order after a button press,
+// otherwise the first (home) one.
+static uint8_t pickScreen(bool evening, bool button, uint8_t current) {
+  const uint8_t *order = evening ? EVENING_ORDER : DAY_ORDER;
+  if (!button) return order[0];
+  for (int i = 0; i < SCREEN_COUNT; i++) {
+    if (order[i] == current) return order[(i + 1) % SCREEN_COUNT];
+  }
+  return order[0];
+}
 
 // SwitchBot meters. The last readings stay in RTC memory so a sensor missed on one scan
 // still shows its previous value; they are cleared if the sensor list changes.
@@ -165,12 +193,21 @@ uint32_t readBatteryVoltage();
  */
 void BeginSleep() {
   epd_poweroff_all();
-  UpdateLocalTime();
-  
+  bool rtcSet = UpdateLocalTime();
+
   // Calculate sleep duration: align to next SleepDuration minute boundary
   // Example: if SleepDuration=60 and current time is 14:23:45, sleep until 15:00:00
-  int minutesUntilNext = settings.SleepDuration - (CurrentMin % settings.SleepDuration);
+  // In the evening the interval is EVENING_INTERVAL_MIN (or SleepDuration if shorter).
+  int interval = settings.SleepDuration;
+  if (rtcSet && isEveningHour(CurrentHour) && interval > EVENING_INTERVAL_MIN) interval = EVENING_INTERVAL_MIN;
+  int minutesUntilNext = interval - (CurrentMin % interval);
   int secondsUntilNext = (minutesUntilNext * 60) - CurrentSec;
+  // Don't sleep past the start of the evening (e.g. SleepDuration=45 would skip 19:00).
+  long nowSec = CurrentHour * 3600L + CurrentMin * 60L + CurrentSec;
+  long eveningSec = EVENING_START_HOUR * 3600L;
+  if (rtcSet && nowSec < eveningSec && nowSec + secondsUntilNext > eveningSec) {
+    secondsUntilNext = eveningSec - nowSec;
+  }
   SleepTimer = secondsUntilNext + Delta; // Add compensation offset
   
   esp_sleep_enable_timer_wakeup(SleepTimer * 1000000LL); // Convert to microseconds
@@ -557,12 +594,15 @@ void setup() {
     lowBatteryScreenShown = false; // Reset flag when battery is good
   }
 
-  // Button 3 advances to the next screen; any other wake returns to the main screen.
+  // Button 3 advances to the next screen; any other wake returns to the home screen.
   buttonWake = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0);
-  screenIndex = buttonWake ? (screenIndex + 1) % SCREEN_COUNT : SCREEN_MAIN;
+  bool rtcWasSet = UpdateLocalTime();
+  bool evening = rtcWasSet && isEveningHour(CurrentHour);
+  screenIndex = pickScreen(evening, buttonWake, screenIndex);
 #if DEBUG_LEVEL
   if (Serial) {
-    Serial.printf("Wake by %s, screen %u\n", buttonWake ? "button" : "timer/reset", screenIndex);
+    Serial.printf("Wake by %s, %s, screen %u\n", buttonWake ? "button" : "timer/reset",
+                  evening ? "evening" : "day", screenIndex);
   }
 #endif
 
@@ -579,6 +619,7 @@ void setup() {
         drawWiFiErrorScreen();
         epd_draw_grayscale_image(epd_full_screen(), framebuffer);
         epd_poweroff_all();
+        shownScreen = 0xFF;
         BeginSleep();
         return;
       }
@@ -591,6 +632,7 @@ void setup() {
     DisplayWeather();
     epd_draw_grayscale_image(epd_full_screen(), framebuffer);
     epd_poweroff_all();
+    shownScreen = screenIndex;
     BeginSleep();
     return;
   }
@@ -688,6 +730,9 @@ void setup() {
         Serial.println(WakeUp ? "true" : "false");
       }
 #endif
+      // A secondary screen (e.g. the evening thermometers at midnight) must not stay up
+      // all night just because it is outside wake hours: replace it with the main screen.
+      if (!WakeUp && shownScreen != SCREEN_MAIN) WakeUp = true;
     } else {
       // RTC not initialized - always fetch weather to set time from API
 #if DEBUG_LEVEL
@@ -721,8 +766,15 @@ void setup() {
       if (weatherResult == 0) {
         // Update time strings after RTC was set from API
         UpdateLocalTime();
-        
+
         StopWiFi();
+        // After a reset the clock was unknown, so the day order was assumed. Now that the
+        // API has set it, show the thermometers if it is actually evening.
+        if (!rtcWasSet && !buttonWake && isEveningHour(CurrentHour)) {
+          screenIndex = SCREEN_SWITCHBOT;
+          readSwitchBotSensors();
+          UpdateLocalTime();
+        }
         epd_poweron();
         epd_clear();
         
@@ -741,6 +793,7 @@ void setup() {
 #endif
         epd_draw_grayscale_image(epd_full_screen(), framebuffer);
         epd_poweroff_all();
+        shownScreen = screenIndex;
 #if DEBUG_LEVEL
         if (Serial) {
           Serial.println("Display updated successfully");
